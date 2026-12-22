@@ -30,3 +30,10 @@ export function getAgentImageUrl(imageKey: string | null) {
 
   return url.toString()
 }
+
+export function getDiscoverImageUrl(agentId: string, imageKey: string | null) {
+  if (!imageKey) return null
+  const url = new URL(`/rpc/agent/discover/${encodeURIComponent(agentId)}/image`, resolveApiBaseUrl())
+  url.searchParams.set("v", imageKey)
+  return url.toString()
+}

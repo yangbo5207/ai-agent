@@ -8,6 +8,10 @@
     "dev:admin": "turbo run dev --filter=admin",
     "dev:api": "turbo run dev --filter=@repo/api",
     "dev:api:test": "turbo run dev:test --filter=@repo/api",
+    "deploy:api": "pnpm --filter @repo/api db:migrate:production && pnpm --filter @repo/api deploy:production",
+    "deploy:web": "pnpm --filter web build && CLOUDFLARE_ACCOUNT_ID=629f5983e568d0d6b2439f06a93f8ca4 pnpm --filter @repo/api exec wrangler pages deploy out --cwd ../web --project-name ai-agent-web --branch main --profile ai-agent-personal --commit-dirty=true",
+    "deploy:admin": "pnpm --filter admin build && CLOUDFLARE_ACCOUNT_ID=629f5983e568d0d6b2439f06a93f8ca4 pnpm --filter @repo/api exec wrangler pages deploy out --cwd ../admin --project-name ai-agent-admin --branch main --profile ai-agent-personal --commit-dirty=true",
+    "deploy:production": "pnpm deploy:api && pnpm deploy:web && pnpm deploy:admin",
     "build:web:test": "turbo run build:test --filter=web",
     "start:web:test": "turbo run start:test --filter=web",
     "build:admin:test": "turbo run build:test --filter=admin",
@@ -17,12 +21,12 @@
     "check-types": "turbo run check-types"
   },
   "devDependencies": {
-    "prettier": "^3.7.4",
-    "turbo": "^2.9.6",
-    "typescript": "5.9.2"
+    "prettier": "^3.9.10",
+    "turbo": "^2.11.10",
+    "typescript": "catalog:"
   },
-  "packageManager": "pnpm@10.33.1+sha512.05ba3c1d5d1c18f68df06470d74055e62d41fc110a0c660db1b2dfb2785327f04cf0f68345d4609bc52089e7fa0343c31593b2f9594e2c5d5da426230acc9820",
+  "packageManager": "pnpm@10.33.4+sha512.1c67b3b359b2d408119ba1ed289f34b8fc3c6873412bec6fd264fbdc82489e510fcbecb9ce9d22dae7f3b76269d8441046014bdca53b9979cd7a561ad631b800",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   }
 }

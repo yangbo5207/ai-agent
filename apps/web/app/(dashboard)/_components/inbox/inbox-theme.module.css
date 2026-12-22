@@ -1,0 +1,110 @@
+.palette,
+.theme,
+.theme:global(.dark) {
+  --companion-bg: #14151a;
+  --companion-panel: #1b1c23;
+  --companion-elevated: #252630;
+  --companion-hover: #2a2b35;
+  --companion-border: #30313c;
+  --companion-fg: #f2eff3;
+  --companion-muted: #aaa6b4;
+  --companion-dim: #858191;
+  --companion-accent: #e4b8cd;
+  --companion-accent-strong: #292027;
+  --companion-accent-soft: #332832;
+  --companion-danger: #efb4be;
+  --companion-danger-bg: #322229;
+  --companion-danger-border: #68424e;
+}
+
+.theme,
+.theme:global(.dark) {
+  color-scheme: dark;
+  --background: var(--companion-bg);
+  --foreground: var(--companion-fg);
+  --card: var(--companion-panel);
+  --card-foreground: var(--companion-fg);
+  --popover: var(--companion-elevated);
+  --popover-foreground: var(--companion-fg);
+  --primary: var(--companion-accent);
+  --primary-foreground: var(--companion-accent-strong);
+  --secondary: var(--companion-elevated);
+  --secondary-foreground: var(--companion-fg);
+  --muted: var(--companion-elevated);
+  --muted-foreground: var(--companion-muted);
+  --accent: var(--companion-hover);
+  --accent-foreground: var(--companion-fg);
+  --destructive: var(--companion-danger);
+  --border: var(--companion-border);
+  --input: var(--companion-border);
+  --ring: var(--companion-accent);
+  --sidebar: var(--companion-panel);
+  --sidebar-foreground: var(--companion-muted);
+  --sidebar-primary: var(--companion-accent);
+  --sidebar-primary-foreground: var(--companion-accent-strong);
+  --sidebar-accent: var(--companion-accent-soft);
+  --sidebar-accent-foreground: var(--companion-accent);
+  --sidebar-border: var(--companion-border);
+  --sidebar-ring: var(--companion-accent);
+
+  color: var(--companion-fg);
+  scrollbar-color: #494551 transparent;
+  scrollbar-width: thin;
+}
+
+.theme ::selection {
+  background: #654559;
+  color: #fff;
+}
+
+.theme :focus-visible {
+  outline-color: var(--companion-accent);
+}
+
+/* Keep homepage link colors above the unlayered global a { color: inherit }
+   reset, without changing links on the other dashboard pages. */
+.primaryLink {
+  color: var(--companion-accent-strong);
+}
+
+.accentLink,
+.markdown a {
+  color: var(--companion-accent);
+}
+
+.textLink,
+.navigationLink {
+  color: var(--companion-muted);
+}
+
+.textLink:hover,
+.navigationLink:hover {
+  color: var(--companion-fg);
+}
+
+.navigationLink[data-active="true"] {
+  color: var(--companion-accent);
+}
+
+.messageActions {
+  min-height: 1.75rem;
+}
+
+@media (min-width: 768px) and (hover: hover) and (pointer: fine) {
+  .messageActions {
+    opacity: 0;
+    transition: opacity 150ms ease;
+  }
+
+  :global(.group):hover .messageActions,
+  :global(.group):focus-within .messageActions,
+  .messageActions[data-persistent="true"] {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .messageActions {
+    transition: none;
+  }
+}

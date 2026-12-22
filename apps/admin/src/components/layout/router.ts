@@ -25,8 +25,16 @@ export const data = {
       url: '/subscription-plans',
     },
     {
+      title: '运营中心',
+      url: '/growth',
+    },
+    {
       title: '订阅管理',
       url: '/subscriptions',
+    },
+    {
+      title: '陪伴点与计费',
+      url: '/billing',
     },
     {
       title: '财务管理',

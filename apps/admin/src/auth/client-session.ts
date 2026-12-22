@@ -66,7 +66,11 @@ export function saveClientSession(input: Pick<AdminPasswordLoginResponse, 'acces
 }
 
 export function saveClientRefreshSession(input: Pick<AdminTokenRefreshResponse, 'accessToken' | 'refreshToken' | 'session'>) {
-  saveClientSession(input)
+  const previous = readClientSession()
+  currentSession = { accessToken: input.accessToken, refreshToken: input.refreshToken, session: input.session }
+  if (canUseStorage()) window.localStorage.setItem(storageKey, JSON.stringify(currentSession))
+  // Renewing the same session must not unmount an in-flight billing confirmation.
+  if (previous?.session.userId !== input.session.userId || previous?.session.sessionId !== input.session.sessionId) notifySessionChanged()
 }
 
 export function clearClientSession() {

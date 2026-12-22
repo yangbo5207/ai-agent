@@ -13,6 +13,7 @@ export default function FinancePageRoute() {
     totalRefundAmountCents,
     totalNetRevenueCents,
     isLoading,
+    isRefreshing,
     error,
     refetch,
     createBill,
@@ -32,6 +33,7 @@ export default function FinancePageRoute() {
       totalRefundAmountCents={totalRefundAmountCents}
       totalNetRevenueCents={totalNetRevenueCents}
       isLoading={isLoading}
+      isRefreshing={isRefreshing}
       isCreatingBill={isCreatingBill}
       isUpdatingBill={isUpdatingBill}
       errorMessage={error instanceof Error ? error.message : ''}

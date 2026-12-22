@@ -2,6 +2,9 @@
 
 const nextConfig = {
   output: "export",
+  experimental: {
+    agentUpgrade: "security"
+  },
   images: {
     unoptimized: true,
   },

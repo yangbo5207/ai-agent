@@ -6,60 +6,32 @@ import {
   CreateSubscriptionPlanResponseSchema,
   DeleteSubscriptionPlanRequestSchema,
   DisableSubscriptionPlanRequestSchema,
+  EnableSubscriptionPlanRequestSchema,
   SubscriptionPlanListResponseSchema,
   UpdateSubscriptionPlanRequestSchema,
   buildSuccess,
 } from '@repo/contracts'
 import { zValidator } from '@hono/zod-validator'
-import { authUnauthorizedError } from '@/auth/errors'
 import { buildValidationErrorHandler } from '@/auth/http'
-import { verifyAccessToken } from '@/auth/jwt'
 import {
   createSubscriptionPlan,
   deleteSubscriptionPlan,
   disableSubscriptionPlan,
+  enableSubscriptionPlan,
   listSubscriptionPlans,
   updateSubscriptionPlan,
 } from '@/auth/repository'
 import type { ApiBindings } from '@/bindings'
+import { requireBillingIdentity } from '@/billing/access'
 import { getDb } from '@/db/client'
-import { getApiEnv } from '@/env'
 import { createApiMeta } from '@/lib/api-meta'
 import { AppError } from '@/lib/app-error'
+import { syncUserSubscription } from '@/subscription/service'
 
 const subscriptionPlanRoute = new Hono<{ Bindings: ApiBindings }>()
 
 async function requireAdminOwner(c: Context<{ Bindings: ApiBindings }>) {
-  const authorization = c.req.header('authorization')
-
-  if (!authorization?.startsWith('Bearer ')) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const token = authorization.slice('Bearer '.length).trim()
-
-  if (!token) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const env = getApiEnv(c.env)
-
-  try {
-    const claims = await verifyAccessToken({
-      token,
-      secret: env.JWT_ACCESS_SECRET,
-    })
-
-    if (!claims.roles.includes('admin_owner')) {
-      throw new AppError(BizCode.AUTH_FORBIDDEN, 'Admin owner role required', 403)
-    }
-  } catch (error) {
-    if (error instanceof AppError) {
-      throw error
-    }
-
-    throw authUnauthorizedError('Access token is invalid')
-  }
+  return requireBillingIdentity(c, 'admin')
 }
 
 subscriptionPlanRoute.get('/list', async (c) => {
@@ -93,6 +65,10 @@ subscriptionPlanRoute.post(
         price: payload.price,
         billingPeriod: payload.billingPeriod,
         maxAgents: payload.maxAgents,
+        includedCreditUnits: payload.includedCreditUnits,
+        durationDays: payload.durationDays,
+        grantIntervalDays: payload.grantIntervalDays,
+        allowedModels: payload.allowedModels,
         supportsGroupChat: payload.supportsGroupChat,
         supportsMultiAgentLinkage: payload.supportsMultiAgentLinkage,
         supportsDiscoverSquare: payload.supportsDiscoverSquare,
@@ -119,10 +95,10 @@ subscriptionPlanRoute.post(
   '/update',
   zValidator('json', UpdateSubscriptionPlanRequestSchema, buildValidationErrorHandler('Invalid subscription plan update payload')),
   async (c) => {
-    await requireAdminOwner(c)
+    const claims = await requireAdminOwner(c)
 
     const payload = c.req.valid('json')
-    await updateSubscriptionPlan({
+    const updated = await updateSubscriptionPlan({
       db: getDb(c.env.DB),
       planId: payload.planId,
       name: payload.name,
@@ -130,11 +106,19 @@ subscriptionPlanRoute.post(
       price: payload.price,
       billingPeriod: payload.billingPeriod,
       maxAgents: payload.maxAgents,
+      includedCreditUnits: payload.includedCreditUnits,
+      durationDays: payload.durationDays,
+      grantIntervalDays: payload.grantIntervalDays,
+      allowedModels: payload.allowedModels,
       supportsGroupChat: payload.supportsGroupChat,
       supportsMultiAgentLinkage: payload.supportsMultiAgentLinkage,
       supportsDiscoverSquare: payload.supportsDiscoverSquare,
       supportsAgentTimeEvolution: payload.supportsAgentTimeEvolution,
       nowMs: Date.now(),
+    })
+    if (!updated) throw new AppError(BizCode.COMMON_NOT_FOUND, '套餐不存在或已删除。', 404)
+    await syncUserSubscription(c.env, undefined, Date.now(), {
+      planId: payload.planId, actorUserId: claims.sub, expectedCatalogUpdatedAtMs: updated.updatedAtMs,
     })
 
     return c.json(buildSuccess({ success: true }, createApiMeta()))
@@ -148,12 +132,25 @@ subscriptionPlanRoute.post(
     await requireAdminOwner(c)
 
     const payload = c.req.valid('json')
-    await disableSubscriptionPlan({
+    const updated = await disableSubscriptionPlan({
       db: getDb(c.env.DB),
       planId: payload.planId,
       nowMs: Date.now(),
     })
+    if (!updated) throw new AppError(BizCode.COMMON_NOT_FOUND, '套餐不存在或已删除。', 404)
 
+    return c.json(buildSuccess({ success: true }, createApiMeta()))
+  },
+)
+
+subscriptionPlanRoute.post(
+  '/enable',
+  zValidator('json', EnableSubscriptionPlanRequestSchema, buildValidationErrorHandler('Invalid subscription plan enable payload')),
+  async (c) => {
+    await requireAdminOwner(c)
+    const payload = c.req.valid('json')
+    const updated = await enableSubscriptionPlan({ db: getDb(c.env.DB), planId: payload.planId, nowMs: Date.now() })
+    if (!updated) throw new AppError(BizCode.COMMON_NOT_FOUND, '套餐不存在或已删除。', 404)
     return c.json(buildSuccess({ success: true }, createApiMeta()))
   },
 )
@@ -165,11 +162,12 @@ subscriptionPlanRoute.post(
     await requireAdminOwner(c)
 
     const payload = c.req.valid('json')
-    await deleteSubscriptionPlan({
+    const updated = await deleteSubscriptionPlan({
       db: getDb(c.env.DB),
       planId: payload.planId,
       nowMs: Date.now(),
     })
+    if (!updated) throw new AppError(BizCode.COMMON_NOT_FOUND, '套餐不存在或已删除。', 404)
 
     return c.json(buildSuccess({ success: true }, createApiMeta()))
   },

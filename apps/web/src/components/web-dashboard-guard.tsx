@@ -1,36 +1,20 @@
 "use client"
 
-import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import type { BizCodeValue, UserProfileResponse, WebAuthSession } from '@repo/contracts'
-import { clearClientSession, readClientSession, sessionChangedEventName } from '@/auth/client-session'
+import type { UserProfileResponse, WebAuthSession } from '@repo/contracts'
+import { readClientSession, sessionChangedEventName } from '@/auth/client-session'
 import { getWebUserProfile } from '@/auth/api'
+import { authEntryHref } from '@/lib/companion-entry'
 
 type WebDashboardContextValue = {
   profile: UserProfileResponse
   session: WebAuthSession
   refreshProfile: () => Promise<void>
+  applyProfile: (profile: UserProfileResponse) => void
 }
 
 const WebDashboardContext = createContext<WebDashboardContextValue | null>(null)
-
-const authFailureCodes: Set<BizCodeValue | 'SESSION_REFRESH_FAILED'> = new Set([
-  'AUTH.UNAUTHORIZED',
-  'AUTH.REFRESH_TOKEN_INVALID',
-  'AUTH.REFRESH_TOKEN_REPLAYED',
-  'AUTH.SESSION_REVOKED',
-  'SESSION_REFRESH_FAILED',
-])
-
-function isAuthFailure(error: unknown) {
-  if (!(error instanceof Error)) {
-    return false
-  }
-
-  const appError = error as Error & { code?: BizCodeValue }
-
-  return appError.message === 'Session refresh failed' || Boolean(appError.code && authFailureCodes.has(appError.code))
-}
 
 type WebDashboardGuardProps = {
   children: React.ReactNode
@@ -40,53 +24,102 @@ export function WebDashboardGuard({ children }: WebDashboardGuardProps) {
   const router = useRouter()
   const [context, setContext] = useState<WebDashboardContextValue | null>(null)
   const [isLoading, setIsLoading] = useState(true)
+  const [profileLoadFailed, setProfileLoadFailed] = useState(false)
+  const currentUserIdRef = useRef<string | null>(null)
+  const currentSessionIdRef = useRef<string | null>(null)
+  const profileRequestRef = useRef(0)
+  const mountedRef = useRef(false)
 
-  const loadProfile = useCallback(async function loadProfile() {
+  const applyProfile = useCallback((profile: UserProfileResponse) => {
+    if (!mountedRef.current || profile.id !== currentUserIdRef.current
+      || readClientSession()?.session.userId !== profile.id) return
+    // A mutation response is newer than a profile request that began before it.
+    profileRequestRef.current += 1
+    setContext((current) => current?.profile.id === profile.id ? { ...current, profile } : current)
+  }, [])
+
+  const loadProfile = useCallback(async function loadProfile(reportErrors = false) {
+    if (!mountedRef.current) return
+    const requestId = ++profileRequestRef.current
     const storedSession = readClientSession()
+    const userId = storedSession?.session.userId ?? null
+    const sessionId = storedSession?.session.sessionId ?? null
+    const accountChanged = currentUserIdRef.current !== userId || currentSessionIdRef.current !== sessionId
+    currentUserIdRef.current = userId
+    currentSessionIdRef.current = sessionId
+    setProfileLoadFailed(false)
+
+    if (accountChanged) {
+      setContext(null)
+      setIsLoading(Boolean(storedSession))
+    }
 
     if (!storedSession) {
+      setContext(null)
       setIsLoading(false)
-      router.replace('/login')
+      router.replace(authEntryHref('/welcome',`${window.location.pathname}${window.location.search}${window.location.hash}`))
       return
     }
 
+    const isCurrentRequest = () => mountedRef.current
+      && profileRequestRef.current === requestId
+      && readClientSession()?.session.userId === userId
+      && readClientSession()?.session.sessionId === sessionId
+
     try {
       const nextProfile = await getWebUserProfile()
+      if (!isCurrentRequest()) return
       const latestSession = readClientSession()
+      if (!latestSession || nextProfile.id !== userId) return
 
-      if (!latestSession) {
-        setIsLoading(false)
-        router.replace('/login')
-        return
-      }
-
-      setContext({ profile: nextProfile, session: latestSession.session, refreshProfile: loadProfile })
+      setContext({ profile: nextProfile, session: latestSession.session, refreshProfile: () => loadProfile(true), applyProfile })
     } catch (error) {
-      if (isAuthFailure(error)) {
-        clearClientSession()
-        router.replace('/login')
+      if (isCurrentRequest()) {
+        // The HTTP client clears only the exact credentials it confirmed invalid.
+        // Session events handle that redirect; transient errors keep this page mounted.
+        setProfileLoadFailed(true)
       }
+      if (reportErrors) throw error
     } finally {
-      setIsLoading(false)
+      // A previous request must not finish the new account's loading state.
+      if (isCurrentRequest()) setIsLoading(false)
     }
-  }, [router])
+  }, [router, applyProfile])
 
   useEffect(() => {
+    mountedRef.current = true
+
     function handleSessionChanged() {
-      setIsLoading(true)
+      const latestSession = readClientSession()
+      if (latestSession && latestSession.session.userId === currentUserIdRef.current
+        && latestSession.session.sessionId === currentSessionIdRef.current) {
+        // Token renewal keeps active pages and their mutations mounted. Any
+        // in-flight profile request will use the latest session when it finishes.
+        setContext((current) => current?.profile.id === latestSession.session.userId
+          ? { ...current, session: latestSession.session }
+          : current)
+        return
+      }
       void loadProfile()
     }
 
-    void loadProfile()
     window.addEventListener(sessionChangedEventName, handleSessionChanged)
+    void loadProfile()
 
     return () => {
+      mountedRef.current = false
+      profileRequestRef.current += 1
       window.removeEventListener(sessionChangedEventName, handleSessionChanged)
     }
   }, [loadProfile])
 
   if (isLoading || !context) {
-    return <div className="flex min-h-[50vh] items-center justify-center text-sm text-muted-foreground">Loading workspace…</div>
+    return <div className="flex min-h-svh flex-col items-center justify-center gap-4 bg-[#14151a] px-6 text-center text-sm text-[#aaa6b4]">
+      {profileLoadFailed && !isLoading ? <>
+        <p role="alert">暂时无法读取账户资料，请稍后重试。</p>
+        <button type="button" onClick={() => { void loadProfile() }} className="rounded-full border border-[#30313c] bg-[#252630] px-5 py-2 text-xs text-[#e4b8cd] outline-offset-4 hover:bg-[#2a2b35]">重新加载</button>
+      </> : <p role="status">正在打开你的陪伴空间…</p>}
+    </div>
   }
 
   return <WebDashboardContext.Provider value={context}>{children}</WebDashboardContext.Provider>

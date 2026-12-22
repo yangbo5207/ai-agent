@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { createFinancialBill, deleteFinancialBill, getFinancialBills, updateFinancialBill } from '../api'
 
@@ -14,12 +14,6 @@ export function useAdminFinancePage() {
     queryKey: [...financeQueryKey, selectedMonth ?? 'latest'],
     queryFn: () => getFinancialBills(selectedMonth),
   })
-
-  useEffect(() => {
-    if (!selectedMonth && billsQuery.data?.selectedMonth) {
-      setSelectedMonth(billsQuery.data.selectedMonth)
-    }
-  }, [billsQuery.data?.selectedMonth, selectedMonth])
 
   const createMutation = useMutation({
     mutationFn: createFinancialBill,
@@ -39,8 +33,10 @@ export function useAdminFinancePage() {
 
   const deleteMutation = useMutation({
     mutationFn: deleteFinancialBill,
+    onMutate: () => {
+      setSelectedMonth((current) => current ?? billsQuery.data?.selectedMonth)
+    },
     onSuccess: async () => {
-      setSelectedMonth(undefined)
       await queryClient.invalidateQueries({ queryKey: financeQueryKey })
     },
   })
@@ -54,6 +50,7 @@ export function useAdminFinancePage() {
     totalRefundAmountCents: billsQuery.data?.totalRefundAmountCents ?? 0,
     totalNetRevenueCents: billsQuery.data?.totalNetRevenueCents ?? 0,
     isLoading: billsQuery.isLoading,
+    isRefreshing: billsQuery.isFetching && !billsQuery.isLoading,
     error: billsQuery.error,
     refetch: billsQuery.refetch,
     createBill: createMutation.mutateAsync,
@@ -61,6 +58,6 @@ export function useAdminFinancePage() {
     updateBill: updateMutation.mutateAsync,
     isUpdatingBill: updateMutation.isPending,
     deleteBill: deleteMutation.mutateAsync,
-    deletingBillId: deleteMutation.variables?.billId ?? null,
+    deletingBillId: deleteMutation.isPending ? deleteMutation.variables?.billId ?? null : null,
   }
 }

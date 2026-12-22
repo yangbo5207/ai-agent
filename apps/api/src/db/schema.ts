@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm'
-import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex, type AnySQLiteColumn } from 'drizzle-orm/sqlite-core'
 
 export const users = sqliteTable('users', {
   id: text('id').primaryKey(),
@@ -127,6 +127,10 @@ export const subscriptionPlans = sqliteTable('subscription_plans', {
   price: text('price').notNull(),
   billingPeriod: text('billing_period').notNull(),
   maxAgents: integer('max_agents').notNull(),
+  includedCreditUnits: integer('included_credit_units').notNull().default(0),
+  durationDays: integer('duration_days'),
+  grantIntervalDays: integer('grant_interval_days'),
+  allowedModelsJson: text('allowed_models_json').notNull().default('[]'),
   supportsGroupChat: integer('supports_group_chat').notNull(),
   supportsMultiAgentLinkage: integer('supports_multi_agent_linkage').notNull(),
   supportsDiscoverSquare: integer('supports_discover_square').notNull(),
@@ -153,6 +157,9 @@ export const userSubscriptionBindings = sqliteTable(
     assignedAtMs: integer('assigned_at_ms').notNull(),
     assignedByUserId: text('assigned_by_user_id').references(() => users.id, { onDelete: 'set null' }),
     revokedAtMs: integer('revoked_at_ms'),
+    planSnapshotJson: text('plan_snapshot_json').notNull().default('{}'),
+    expiresAtMs: integer('expires_at_ms'),
+    creditStartAtMs: integer('credit_start_at_ms'),
   },
   (table) => [
     index('idx_user_subscription_bindings_user_id').on(table.userId),
@@ -160,6 +167,24 @@ export const userSubscriptionBindings = sqliteTable(
     uniqueIndex('idx_user_subscription_bindings_one_active_per_user').on(table.userId).where(sql`${table.status} = 'active'`),
   ],
 )
+
+export const subscriptionMutations = sqliteTable('subscription_mutations', {
+  id: text('id').primaryKey(), idempotencyKey: text('idempotency_key').notNull(), requestHash: text('request_hash').notNull(),
+  actorUserId: text('actor_user_id').notNull().references(() => users.id), actorSessionId: text('actor_session_id').notNull(),
+  userId: text('user_id').notNull().references(() => users.id), normalizedEmail: text('normalized_email'),
+  action: text('action').notNull(), planId: text('plan_id').notNull().references(() => subscriptionPlans.id),
+  expectedBindingId: text('expected_binding_id').references(() => userSubscriptionBindings.id),
+  expectedBindingStatus: text('expected_binding_status'),
+  expectedPlanUpdatedAtMs: integer('expected_plan_updated_at_ms'), newBindingId: text('new_binding_id').notNull(),
+  changed: integer('changed').notNull(), reason: text('reason').notNull(), createdAtMs: integer('created_at_ms').notNull(),
+}, table => [uniqueIndex('idx_subscription_mutation_idempotency').on(table.actorUserId, table.idempotencyKey), index('idx_subscription_mutations_user').on(table.userId, table.createdAtMs)])
+
+export const subscriptionAllowanceActivations = sqliteTable('subscription_allowance_activations', {
+  bindingId: text('binding_id').primaryKey().references(() => userSubscriptionBindings.id),
+  source: text('source').notNull().default('system'),
+  beforeSnapshotJson: text('before_snapshot_json').notNull(), afterSnapshotJson: text('after_snapshot_json').notNull(),
+  catalogUpdatedAtMs: integer('catalog_updated_at_ms').notNull(), activatedAtMs: integer('activated_at_ms').notNull(),
+})
 
 export const financialBills = sqliteTable(
   'financial_bills',
@@ -191,6 +216,8 @@ export const userAgentCompanions = sqliteTable(
     userId: text('user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
+    sourceAgentId: text('source_agent_id')
+      .references((): AnySQLiteColumn => userAgentCompanions.id, { onDelete: 'set null' }),
     name: text('name').notNull(),
     headline: text('headline'),
     description: text('description'),
@@ -213,6 +240,22 @@ export const userAgentCompanions = sqliteTable(
   (table) => [
     index('idx_user_agent_companions_user_id').on(table.userId),
     index('idx_user_agent_companions_user_status').on(table.userId, table.status),
+    uniqueIndex('idx_user_agent_companions_user_source').on(table.userId, table.sourceAgentId),
+    index('idx_user_agent_companions_public_published').on(table.visibility, table.status, table.publishedAtMs, table.id),
+    index('idx_user_agent_companions_source').on(table.sourceAgentId),
+  ],
+)
+
+export const discoverAgentFavorites = sqliteTable(
+  'discover_agent_favorites',
+  {
+    userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull().references(() => userAgentCompanions.id, { onDelete: 'cascade' }),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.agentId] }),
+    index('idx_discover_agent_favorites_agent').on(table.agentId),
   ],
 )
 
@@ -261,6 +304,7 @@ export const agentConversationMessages = sqliteTable(
   (table) => [
     index('idx_agent_conversation_messages_conversation_created').on(table.conversationId, table.createdAtMs, table.id),
     index('idx_agent_conversation_messages_agent_created').on(table.userId, table.agentId, table.createdAtMs),
+    index('idx_agent_messages_unread_cursor').on(table.userId, table.agentId, table.role, table.status, table.createdAtMs, table.id),
   ],
 )
 
@@ -381,6 +425,7 @@ export const agentGroupChats = sqliteTable(
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
     title: text('title').notNull(),
+    imageKey: text('image_key'),
     summary: text('summary'),
     messageCount: integer('message_count').notNull(),
     lastMessageAtMs: integer('last_message_at_ms'),
@@ -439,7 +484,23 @@ export const agentGroupChatMessages = sqliteTable(
   (table) => [
     index('idx_agent_group_chat_messages_group_created').on(table.groupChatId, table.createdAtMs, table.id),
     index('idx_agent_group_chat_messages_user_group').on(table.userId, table.groupChatId, table.createdAtMs),
+    index('idx_group_messages_unread_cursor').on(table.userId, table.groupChatId, table.senderType, table.status, table.createdAtMs, table.id),
   ],
+)
+
+export const conversationPreferences = sqliteTable(
+  'conversation_preferences',
+  {
+    userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    kind: text('kind', { enum: ['agent', 'group'] }).notNull(),
+    targetId: text('target_id').notNull(),
+    pinned: integer('pinned', { mode: 'boolean' }).notNull().default(false),
+    archived: integer('archived', { mode: 'boolean' }).notNull().default(false),
+    readCreatedAtMs: integer('read_created_at_ms'),
+    readMessageId: text('read_message_id'),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.kind, table.targetId] })],
 )
 
 export const skillBindings = sqliteTable(
@@ -740,6 +801,7 @@ export const oauthLoginTickets = sqliteTable(
       .notNull()
       .references(() => applications.id, { onDelete: 'cascade' }),
     provider: text('provider').notNull(),
+    isNewUser: integer('is_new_user').notNull().default(0),
     createdAtMs: integer('created_at_ms').notNull(),
     expiresAtMs: integer('expires_at_ms').notNull(),
     usedAtMs: integer('used_at_ms'),
@@ -749,6 +811,114 @@ export const oauthLoginTickets = sqliteTable(
     index('idx_oauth_login_tickets_user_id').on(table.userId),
   ],
 )
+
+// Money is stored as integer CNY micro-units; credits are integer milli-points.
+// Atomic accounting guards and immutable-record triggers live in migration 0022.
+export const billingSettings = sqliteTable('billing_settings', {
+  id:text('id').primaryKey(),mode:text('mode').notNull().default('shadow'),
+  maxOperationCostMicros:integer('max_operation_cost_micros').notNull().default(0),
+  dailyCostBudgetMicros:integer('daily_cost_budget_micros').notNull().default(0),
+  totalCostBudgetMicros:integer('total_cost_budget_micros').notNull().default(0),
+  minimumMarginBps:integer('minimum_margin_bps').notNull().default(6000),feeBps:integer('fee_bps').notNull().default(500),updatedAtMs:integer('updated_at_ms').notNull().default(0),
+})
+export const billingSettingsAudit = sqliteTable('billing_settings_audit', {
+  id:text('id').primaryKey(),actorUserId:text('actor_user_id').notNull().references(()=>users.id),payloadJson:text('payload_json').notNull(),reason:text('reason').notNull(),createdAtMs:integer('created_at_ms').notNull(),
+})
+export const creditAccounts = sqliteTable('credit_accounts', {
+  userId:text('user_id').primaryKey().references(()=>users.id),availableUnits:integer('available_units').notNull().default(0),reservedUnits:integer('reserved_units').notNull().default(0),
+  status:text('status').notNull().default('active'),maxOperationUnits:integer('max_operation_units').notNull().default(0),priceVersionIdsJson:text('price_version_ids_json').notNull().default('[]'),
+})
+export const billingPriceVersions = sqliteTable('billing_price_versions', {
+  id:text('id').primaryKey(),provider:text('provider').notNull(),model:text('model').notNull(),scene:text('scene').notNull(),status:text('status').notNull(),confirmed:integer('confirmed').notNull(),
+  effectiveAtMs:integer('effective_at_ms').notNull(),payloadJson:text('payload_json').notNull(),createdByUserId:text('created_by_user_id').references(()=>users.id),createdAtMs:integer('created_at_ms').notNull(),
+},table=>[index('idx_billing_price_lookup').on(table.provider,table.model,table.scene,table.status,table.effectiveAtMs,table.id)])
+export const creditGrants = sqliteTable('credit_grants', {
+  source: text('source').notNull().default('manual'),
+  subscriptionBindingId: text('subscription_binding_id').references(() => userSubscriptionBindings.id),
+  periodStartAtMs: integer('period_start_at_ms'),
+  id:text('id').primaryKey(),userId:text('user_id').notNull().references(()=>creditAccounts.userId),kind:text('kind').notNull(),units:integer('units').notNull(),
+  availableUnits:integer('available_units').notNull().default(0),reservedUnits:integer('reserved_units').notNull().default(0),consumedUnits:integer('consumed_units').notNull().default(0),
+  cashAmountMicros:integer('cash_amount_micros').notNull(),expiresAtMs:integer('expires_at_ms'),idempotencyKey:text('idempotency_key').notNull(),requestHash:text('request_hash').notNull(),
+  reason:text('reason').notNull(),actorUserId:text('actor_user_id').notNull().references(()=>users.id),createdAtMs:integer('created_at_ms').notNull(),
+},table=>[uniqueIndex('idx_credit_grants_idempotency').on(table.userId,table.idempotencyKey),index('idx_credit_grants_user').on(table.userId,table.expiresAtMs,table.id),uniqueIndex('idx_subscription_grant_period').on(table.subscriptionBindingId,table.periodStartAtMs).where(sql`${table.source} = 'subscription'`)])
+export const subscriptionAllowanceAdjustments = sqliteTable('subscription_allowance_adjustments', {
+  id: text('id').primaryKey(), grantId: text('grant_id').notNull().references(() => creditGrants.id),
+  fromUnits: integer('from_units').notNull(), toUnits: integer('to_units').notNull(),
+  catalogUpdatedAtMs: integer('catalog_updated_at_ms').notNull(),
+  actorUserId: text('actor_user_id').references(() => users.id), createdAtMs: integer('created_at_ms').notNull(),
+}, table => [uniqueIndex('idx_subscription_allowance_adjustment').on(table.grantId, table.toUnits)])
+export const billingCostBudgets = sqliteTable('billing_cost_budgets', {
+  bucket:text('bucket').primaryKey(),reservedMicros:integer('reserved_micros').notNull().default(0),spentMicros:integer('spent_micros').notNull().default(0),
+})
+export const billingOperations = sqliteTable('billing_operations', {
+  subscriptionBindingId: text('subscription_binding_id').references(() => userSubscriptionBindings.id),
+  id:text('id').primaryKey(),userId:text('user_id').notNull().references(()=>creditAccounts.userId),scene:text('scene').notNull(),provider:text('provider').notNull(),model:text('model').notNull(),
+  credentialSource:text('credential_source').notNull(),mode:text('mode').notNull(),status:text('status').notNull(),idempotencyKey:text('idempotency_key').notNull(),requestHash:text('request_hash').notNull(),
+  priceVersionId:text('price_version_id').references(()=>billingPriceVersions.id),parentOperationId:text('parent_operation_id').references(():AnySQLiteColumn=>billingOperations.id),
+  reservedUnits:integer('reserved_units').notNull(),chargedUnits:integer('charged_units').notNull().default(0),refundedUnits:integer('refunded_units').notNull().default(0),maxCostMicros:integer('max_cost_micros').notNull(),knownCostMicros:integer('known_cost_micros').notNull().default(0),
+  internalCostBudgetMicros:integer('internal_cost_budget_micros').notNull().default(0),maxInputTokens:integer('max_input_tokens').notNull(),maxOutputTokens:integer('max_output_tokens').notNull(),maxCalls:integer('max_calls').notNull(),resultReference:text('result_reference'),delivered:integer('delivered').notNull().default(0),
+  costUnknown:integer('cost_unknown').notNull().default(0),usageRevision:integer('usage_revision').notNull().default(0),budgetDay:text('budget_day').notNull(),createdAtMs:integer('created_at_ms').notNull(),updatedAtMs:integer('updated_at_ms').notNull(),reconcileAtMs:integer('reconcile_at_ms').notNull(),
+},table=>[uniqueIndex('idx_billing_operation_idempotency').on(table.userId,table.idempotencyKey),index('idx_billing_operation_user').on(table.userId,table.createdAtMs,table.id),index('idx_billing_operation_subscription').on(table.subscriptionBindingId,table.createdAtMs)])
+export const creditLedger = sqliteTable('credit_ledger', {
+  id:text('id').primaryKey(),userId:text('user_id').notNull().references(()=>creditAccounts.userId),grantId:text('grant_id').notNull().references(()=>creditGrants.id),operationId:text('operation_id').references(()=>billingOperations.id),
+  kind:text('kind').notNull(),availableDelta:integer('available_delta').notNull(),reservedDelta:integer('reserved_delta').notNull(),revenueMicros:integer('revenue_micros').notNull().default(0),
+  reversalOf:text('reversal_of').references(():AnySQLiteColumn=>creditLedger.id),
+  reason:text('reason').notNull(),actorUserId:text('actor_user_id').references(()=>users.id),createdAtMs:integer('created_at_ms').notNull(),
+},table=>[uniqueIndex('idx_credit_ledger_movement').on(table.operationId,table.grantId,table.kind),uniqueIndex('idx_credit_ledger_reversal').on(table.reversalOf),index('idx_credit_ledger_user').on(table.userId,table.createdAtMs,table.id)])
+export const billingCreditRefunds = sqliteTable('billing_credit_refunds', {
+  id:text('id').primaryKey(),operationId:text('operation_id').notNull().references(()=>billingOperations.id),
+  idempotencyKey:text('idempotency_key').notNull(),actorUserId:text('actor_user_id').notNull().references(()=>users.id),
+  reason:text('reason').notNull(),createdAtMs:integer('created_at_ms').notNull(),
+},table=>[uniqueIndex('idx_billing_refund_operation').on(table.operationId),uniqueIndex('idx_billing_refund_idempotency').on(table.idempotencyKey)])
+export const billingReconciliations = sqliteTable('billing_reconciliations', {
+  id:text('id').primaryKey(),operationId:text('operation_id').notNull().references(()=>billingOperations.id),idempotencyKey:text('idempotency_key').notNull(),
+  actorUserId:text('actor_user_id').notNull().references(()=>users.id),reason:text('reason').notNull(),createdAtMs:integer('created_at_ms').notNull(),
+},table=>[uniqueIndex('idx_billing_reconciliation_operation').on(table.operationId),uniqueIndex('idx_billing_reconciliation_idempotency').on(table.idempotencyKey)])
+export const modelUsageEvents = sqliteTable('model_usage_events', {
+  callId:text('call_id').primaryKey(),operationId:text('operation_id').notNull().references(()=>billingOperations.id),userId:text('user_id').notNull().references(()=>users.id),
+  phase:text('phase').notNull(),provider:text('provider').notNull(),model:text('model').notNull(),reportedModel:text('reported_model'),credentialSource:text('credential_source').notNull(),attemptNo:integer('attempt_no').notNull().default(1),
+  status:text('status').notNull(),usageSource:text('usage_source').notNull(),inputTokens:integer('input_tokens'),cacheReadTokens:integer('cache_read_tokens'),cacheWriteTokens:integer('cache_write_tokens'),
+  outputTokens:integer('output_tokens'),reasoningTokens:integer('reasoning_tokens'),imageCount:integer('image_count'),costMicros:integer('cost_micros'),chargeUnits:integer('charge_units'),
+  reservedCostMicros:integer('reserved_cost_micros').notNull(),durationMs:integer('duration_ms').notNull().default(0),success:integer('success').notNull().default(0),delivered:integer('delivered').notNull().default(0),
+  billable:integer('billable').notNull(),providerRequestId:text('provider_request_id'),createdAtMs:integer('created_at_ms').notNull(),
+},table=>[index('idx_usage_user').on(table.userId,table.createdAtMs,table.callId),index('idx_usage_operation').on(table.operationId)])
+
+export const growthConfig = sqliteTable('growth_config', {
+  id:text('id').primaryKey(),payloadJson:text('payload_json').notNull(),updatedAtMs:integer('updated_at_ms').notNull(),
+  trialEnabledAtMs:integer('trial_enabled_at_ms'),updatedByUserId:text('updated_by_user_id').references(()=>users.id),
+})
+export const growthConfigAudit = sqliteTable('growth_config_audit', {
+  id:text('id').primaryKey(),actorUserId:text('actor_user_id').notNull().references(()=>users.id),payloadJson:text('payload_json').notNull(),createdAtMs:integer('created_at_ms').notNull(),
+})
+export const growthTrialEnrollments = sqliteTable('growth_trial_enrollments', {
+  userId:text('user_id').primaryKey().references(()=>users.id),bindingId:text('binding_id').notNull().unique(),planId:text('plan_id').notNull().references(()=>subscriptionPlans.id),
+  source:text('source').notNull().default('system'),configUpdatedAtMs:integer('config_updated_at_ms').notNull(),createdAtMs:integer('created_at_ms').notNull(),
+  messageLimit:integer('message_limit').notNull(),imageLimit:integer('image_limit').notNull(),
+})
+export const growthPlanRequests = sqliteTable('growth_plan_requests', {
+  id:text('id').primaryKey(),userId:text('user_id').notNull().references(()=>users.id),planId:text('plan_id').notNull().references(()=>subscriptionPlans.id),
+  planName:text('plan_name').notNull(),planPrice:text('plan_price').notNull(),note:text('note').notNull(),status:text('status').notNull(),
+  expectedBindingId:text('expected_binding_id'),expectedBindingStatus:text('expected_binding_status'),expectedPlanUpdatedAtMs:integer('expected_plan_updated_at_ms').notNull(),
+  reviewNote:text('review_note'),reviewedAtMs:integer('reviewed_at_ms'),reviewedByUserId:text('reviewed_by_user_id').references(()=>users.id),
+  createdAtMs:integer('created_at_ms').notNull(),updatedAtMs:integer('updated_at_ms').notNull(),
+},table=>[uniqueIndex('idx_growth_request_pending').on(table.userId,table.planId).where(sql`${table.status} IN ('pending','needs_info')`),index('idx_growth_requests_status').on(table.status,table.updatedAtMs)])
+export const growthPlanRequestReviews = sqliteTable('growth_plan_request_reviews', {
+  id:text('id').primaryKey(),requestId:text('request_id').notNull().references(()=>growthPlanRequests.id),expectedUpdatedAtMs:integer('expected_updated_at_ms').notNull(),
+  status:text('status').notNull(),note:text('note').notNull(),actorUserId:text('actor_user_id').notNull().references(()=>users.id),actorSessionId:text('actor_session_id').notNull(),createdAtMs:integer('created_at_ms').notNull(),
+},table=>[uniqueIndex('idx_growth_request_review_once').on(table.requestId,table.expectedUpdatedAtMs)])
+export const growthAttributions = sqliteTable('growth_attributions', {
+  userId:text('user_id').primaryKey().references(()=>users.id),anonymousId:text('anonymous_id').notNull(),source:text('source').notNull(),medium:text('medium').notNull(),
+  campaign:text('campaign').notNull(),referral:text('referral').notNull(),createdAtMs:integer('created_at_ms').notNull(),
+},table=>[index('idx_growth_attribution_channel').on(table.source,table.medium,table.campaign)])
+export const growthEvents = sqliteTable('growth_events', {
+  id:text('id').primaryKey(),name:text('name').notNull(),anonymousId:text('anonymous_id').notNull(),userId:text('user_id').references(()=>users.id),
+  source:text('source').notNull(),medium:text('medium').notNull(),campaign:text('campaign').notNull(),referral:text('referral').notNull(),targetId:text('target_id'),rateKey:text('rate_key').notNull(),createdAtMs:integer('created_at_ms').notNull(),
+},table=>[index('idx_growth_events_rate').on(table.rateKey,table.createdAtMs),index('idx_growth_events_funnel').on(table.name,table.createdAtMs,table.anonymousId)])
+export const growthShares = sqliteTable('growth_shares', {
+  id:text('id').primaryKey(),userId:text('user_id').notNull().references(()=>users.id),kind:text('kind').notNull(),companionId:text('companion_id').references(()=>userAgentCompanions.id),
+  operationId:text('operation_id').references(()=>billingOperations.id),title:text('title').notNull(),introduction:text('introduction').notNull(),imageKey:text('image_key'),
+  createdAtMs:integer('created_at_ms').notNull(),revokedAtMs:integer('revoked_at_ms'),
+},table=>[index('idx_growth_shares_owner').on(table.userId,table.createdAtMs)])
 
 export const schema = {
   users,
@@ -765,10 +935,17 @@ export const schema = {
   defaultAvatarVersions,
   subscriptionPlans,
   userSubscriptionBindings,
+  subscriptionMutations,
+  subscriptionAllowanceActivations,
   financialBills,
   userAgentCompanions,
+  discoverAgentFavorites,
   agentConversations,
   agentConversationMessages,
+  agentGroupChats,
+  agentGroupChatMembers,
+  agentGroupChatMessages,
+  conversationPreferences,
   agentMemories,
   skillBindings,
   skillRuns,
@@ -777,4 +954,6 @@ export const schema = {
   skillToolExecutions,
   skillAuditEvents,
   skillBackgroundJobs,
+  billingSettings,billingSettingsAudit,creditAccounts,billingPriceVersions,creditGrants,subscriptionAllowanceAdjustments,billingCostBudgets,billingOperations,creditLedger,billingCreditRefunds,billingReconciliations,modelUsageEvents,
+  growthConfig,growthConfigAudit,growthTrialEnrollments,growthPlanRequests,growthPlanRequestReviews,growthAttributions,growthEvents,growthShares,
 }

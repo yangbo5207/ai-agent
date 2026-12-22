@@ -12,7 +12,7 @@ import type { BackgroundSkillDefinition } from '../../core/types'
 
 export const goalCheckInPayloadSchema = z.object({
   agentId: z.string().trim().min(1),
-  agentName: z.string().trim().min(1).max(80),
+  agentName: z.string().trim().min(1).max(120),
   conversationId: z.string().trim().min(1),
   note: z.string().trim().max(500).nullable(),
 })

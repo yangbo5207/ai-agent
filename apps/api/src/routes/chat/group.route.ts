@@ -1,5 +1,5 @@
 import { uuidv7 } from 'uuidv7'
-import { Hono, type Context } from 'hono'
+import { Hono } from 'hono'
 import { zValidator } from '@hono/zod-validator'
 import { ChatPromptTemplate } from '@langchain/core/prompts'
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph'
@@ -20,9 +20,8 @@ import {
   type AgentGroupChat,
   type AgentGroupChatMessage,
 } from '@repo/contracts'
-import { authUnauthorizedError } from '@/auth/errors'
 import { buildValidationErrorHandler } from '@/auth/http'
-import { verifyAccessToken } from '@/auth/jwt'
+import { requireWebAccessToken } from '@/auth/web-access'
 import {
   addAgentGroupChatMembers,
   createAgentGroupChat,
@@ -44,7 +43,10 @@ import { getDb } from '@/db/client'
 import { getApiEnv } from '@/env'
 import { createApiMeta } from '@/lib/api-meta'
 import { AppError } from '@/lib/app-error'
+import { assertSubscriptionFeature, getOperationEntitlements } from '@/subscription/entitlements'
 import { executeConfiguredSkillTurnSafely } from '@/skills'
+import { beginBillingOperation } from '@/billing/service'
+import { createMeteredFetch, finishMeteredOperation, hashBillingRequest, markMeteredCallsDelivered, requireNewBillingOperation, resolveBillingProvider, type BillingFetchContext } from '@/billing/metered-fetch'
 
 type ChatCompletionMessage = {
   role: 'system' | 'user' | 'assistant'
@@ -57,6 +59,9 @@ type ChatProviderConfig = {
   model: string
   wireApi: 'chat_completions' | 'responses'
   reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high'
+  billing?: BillingFetchContext
+  fallback?: boolean
+  allowMultiAgentLinkage?: boolean
 }
 
 const groupChatRoute = new Hono<{ Bindings: ApiBindings }>()
@@ -77,6 +82,7 @@ type AgentMemoryForPrompt = {
 type PlannedAgentReply = {
   agent: AgentGroupChatAgentRecord
   content: string
+  callIds?: string[]
   replyKind?: 'primary' | 'cross_agent'
   respondToAgentId?: string | null
   crossReplyReason?: string | null
@@ -176,31 +182,6 @@ const GroupChatCrossReplyPlanSchema = z.object({
 
 type GroupChatCrossReplyPlan = z.infer<typeof GroupChatCrossReplyPlanSchema>
 
-async function requireWebAccessToken(c: Context<{ Bindings: ApiBindings }>) {
-  const authorization = c.req.header('authorization')
-
-  if (!authorization?.startsWith('Bearer ')) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const token = authorization.slice('Bearer '.length).trim()
-
-  if (!token) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const env = getApiEnv(c.env)
-
-  try {
-    return await verifyAccessToken({
-      token,
-      secret: env.JWT_ACCESS_SECRET,
-      expectedApp: 'web',
-    })
-  } catch {
-    throw authUnauthorizedError('Access token is invalid')
-  }
-}
 
 function normalizeText(text: string, limit = 8000) {
   return text.replace(/\s+\n/g, '\n').trim().slice(0, limit)
@@ -237,6 +218,7 @@ function toGroupChatResponse(groupChat: AgentGroupChatRecord): AgentGroupChat {
   return {
     id: groupChat.id,
     title: groupChat.title,
+    imageKey: groupChat.imageKey,
     summary: groupChat.summary,
     messageCount: groupChat.messageCount,
     lastMessageAtMs: groupChat.lastMessageAtMs,
@@ -283,14 +265,18 @@ function resolveChatProviderConfig(params: {
   }
 }
 
-function buildLangChainChatModel(providerConfig: ChatProviderConfig) {
+function buildLangChainChatModel(providerConfig: ChatProviderConfig, phase: string) {
+  if (!providerConfig.billing) throw new Error('Missing billing context')
   return new ChatOpenAI({
     model: providerConfig.model,
     apiKey: providerConfig.apiKey,
     temperature: 0,
+    maxRetries: 0,
+    maxTokens: 1536,
     useResponsesApi: providerConfig.wireApi === 'responses',
     configuration: {
       baseURL: providerConfig.baseURL.replace(/\/$/, ''),
+      fetch: createMeteredFetch({ context: providerConfig.billing, phase, billable: false, maxOutputTokens: 1536 }),
     },
     ...(providerConfig.reasoningEffort ? { reasoning: { effort: providerConfig.reasoningEffort } } : {}),
     ...(providerConfig.wireApi === 'responses' ? { zdrEnabled: true } : {}),
@@ -438,9 +424,11 @@ async function fetchUpstreamText(params: {
   providerConfig: ChatProviderConfig
   messages: ChatCompletionMessage[]
   signal: AbortSignal
+  phase: string
 }) {
   const request = getUpstreamChatRequest(params.providerConfig, params.messages)
-  const upstream = await fetch(request.url, {
+  if (!params.providerConfig.billing) throw new Error('Missing billing context')
+  const upstream = await createMeteredFetch({ context: params.providerConfig.billing, phase: params.phase, billable: !params.providerConfig.fallback, maxOutputTokens: 1024 })(request.url, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${params.providerConfig.apiKey}`,
@@ -451,6 +439,8 @@ async function fetchUpstreamText(params: {
   })
   const contentType = upstream.headers.get('content-type') ?? ''
   const rawText = await upstream.text()
+  const callId = upstream.headers.get('x-billing-call-id')
+  const result = (text: string, valid = true) => ({ text, callIds: valid && callId ? [callId] : [] })
 
   if (!upstream.ok) {
     console.warn('Group chat upstream failed', {
@@ -462,18 +452,19 @@ async function fetchUpstreamText(params: {
   }
 
   if (looksLikeHtmlPayload(rawText)) {
-    return htmlUpstreamMessage
+    return result(htmlUpstreamMessage, false)
   }
 
   if (contentType.includes('application/json') || rawText.trim().startsWith('{') || rawText.trim().startsWith('[')) {
     try {
-      return normalizeText(extractTextFromJsonPayload(JSON.parse(rawText)) || emptyUpstreamMessage, 4000)
+      const text = extractTextFromJsonPayload(JSON.parse(rawText))
+      return result(normalizeText(text || emptyUpstreamMessage, 4000), Boolean(text))
     } catch {
-      return emptyUpstreamMessage
+      return result(emptyUpstreamMessage, false)
     }
   }
 
-  return normalizeText(rawText || emptyUpstreamMessage, 4000)
+  return result(normalizeText(rawText || emptyUpstreamMessage, 4000), Boolean(rawText.trim()))
 }
 
 function findExplicitlyMentionedAgents(agents: AgentGroupChatAgentRecord[], userText: string) {
@@ -1142,6 +1133,7 @@ async function buildAgentReply(params: {
     providerConfig: params.providerConfig,
     messages,
     signal: params.signal,
+    phase: `group_reply:${params.agent.id}`,
   })
 }
 
@@ -1212,13 +1204,14 @@ async function buildCrossAgentReply(params: {
       ].filter(Boolean).join('\n'),
     },
   ]
-  const text = await fetchUpstreamText({
+  const response = await fetchUpstreamText({
     providerConfig: params.providerConfig,
     messages,
     signal: params.signal,
+    phase: `group_cross_reply:${params.agent.id}`,
   })
 
-  return normalizeText(text, 800)
+  return { ...response, text: normalizeText(response.text, 800) }
 }
 
 async function invokeStructuredGroupChatIntent(params: {
@@ -1230,7 +1223,7 @@ async function invokeStructuredGroupChatIntent(params: {
   userText: string
   signal: AbortSignal
 }) {
-  const model = buildLangChainChatModel(params.providerConfig)
+  const model = buildLangChainChatModel(params.providerConfig, 'group_intent')
   const structuredModel = model.withStructuredOutput(GroupChatIntentSchema, {
     name: 'agent_group_chat_intent',
     method: params.method,
@@ -1268,7 +1261,7 @@ async function classifyGroupChatIntentWithLangGraph(params: {
     }
   }
 
-  console.warn('LangGraph group chat intent classification failed', lastError)
+  console.warn('LangGraph group chat intent classification failed', { name: lastError instanceof Error ? lastError.name : 'UnknownError' })
   return buildFallbackGroupChatIntent({
     agents: params.agents,
     userText: params.userText,
@@ -1284,7 +1277,7 @@ async function invokeStructuredGroupUserEmotion(params: {
   userText: string
   signal: AbortSignal
 }) {
-  const model = buildLangChainChatModel(params.providerConfig)
+  const model = buildLangChainChatModel(params.providerConfig, 'group_emotion')
   const structuredModel = model.withStructuredOutput(GroupChatUserEmotionSchema, {
     name: 'agent_group_chat_user_emotion',
     method: params.method,
@@ -1325,7 +1318,7 @@ async function detectGroupUserEmotionWithLangGraph(params: {
     }
   }
 
-  console.warn('LangGraph group chat user emotion detection failed', lastError)
+  console.warn('LangGraph group chat user emotion detection failed', { name: lastError instanceof Error ? lastError.name : 'UnknownError' })
   return buildFallbackGroupUserEmotion(params.userText)
 }
 
@@ -1340,7 +1333,7 @@ async function invokeStructuredAgentSelection(params: {
   speakingContext: GroupSpeakingContext
   signal: AbortSignal
 }) {
-  const model = buildLangChainChatModel(params.providerConfig)
+  const model = buildLangChainChatModel(params.providerConfig, 'group_selection')
   const structuredModel = model.withStructuredOutput(GroupChatAgentSelectionSchema, {
     name: 'agent_group_chat_agent_selection',
     method: params.method,
@@ -1392,7 +1385,7 @@ async function selectGroupChatAgentsWithLangGraph(params: {
     }
   }
 
-  console.warn('LangGraph group chat agent selection failed', lastError)
+  console.warn('LangGraph group chat agent selection failed', { name: lastError instanceof Error ? lastError.name : 'UnknownError' })
   return normalizeAgentSelection({
     selection: {
       selectedAgentIds: selectAgentsForReply({
@@ -1424,7 +1417,7 @@ async function invokeStructuredReplyQuality(params: {
   replies: PlannedAgentReply[]
   signal: AbortSignal
 }) {
-  const model = buildLangChainChatModel(params.providerConfig)
+  const model = buildLangChainChatModel(params.providerConfig, 'group_quality')
   const structuredModel = model.withStructuredOutput(GroupChatReplyQualitySchema, {
     name: 'agent_group_chat_reply_quality',
     method: params.method,
@@ -1478,7 +1471,7 @@ async function checkGroupChatReplyQualityWithLangGraph(params: {
     }
   }
 
-  console.warn('LangGraph group chat reply quality check failed', lastError)
+  console.warn('LangGraph group chat reply quality check failed', { name: lastError instanceof Error ? lastError.name : 'UnknownError' })
   return GroupChatReplyQualitySchema.parse({
     approved: true,
     score: 0.72,
@@ -1500,7 +1493,7 @@ async function invokeStructuredCrossReplyPlan(params: {
   primaryReplies: PlannedAgentReply[]
   signal: AbortSignal
 }) {
-  const model = buildLangChainChatModel(params.providerConfig)
+  const model = buildLangChainChatModel(params.providerConfig, 'group_cross_plan')
   const structuredModel = model.withStructuredOutput(GroupChatCrossReplyPlanSchema, {
     name: 'agent_group_chat_cross_reply_plan',
     method: params.method,
@@ -1555,7 +1548,7 @@ async function planCrossAgentRepliesWithLangGraph(params: {
     }
   }
 
-  console.warn('LangGraph group chat cross-agent reply plan failed', lastError)
+  console.warn('LangGraph group chat cross-agent reply plan failed', { name: lastError instanceof Error ? lastError.name : 'UnknownError' })
   return GroupChatCrossReplyPlanSchema.parse({
     enabled: false,
     plans: [],
@@ -1713,7 +1706,7 @@ async function generateGroupRepliesNode(state: typeof GroupChatOrchestrationStat
   const replies: PlannedAgentReply[] = []
 
   if (selection.mode === 'multi_parallel') {
-    const parallelReplies = await Promise.all(state.selectedAgents.map(async (agent) => {
+    const parallelResults = await Promise.allSettled(state.selectedAgents.map(async (agent) => {
       const assistantText = await buildAgentReply({
         providerConfig: state.providerConfig,
         groupChat: state.groupChat,
@@ -1730,12 +1723,14 @@ async function generateGroupRepliesNode(state: typeof GroupChatOrchestrationStat
 
       return {
         agent,
-        content: assistantText,
+        content: assistantText.text,
+        callIds: assistantText.callIds,
         replyKind: 'primary' as const,
       }
     }))
-
-    replies.push(...parallelReplies)
+    const failure = parallelResults.find((result) => result.status === 'rejected')
+    if (failure?.status === 'rejected') throw failure.reason
+    replies.push(...parallelResults.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []))
   } else {
     for (const agent of state.selectedAgents) {
       const assistantText = await buildAgentReply({
@@ -1764,7 +1759,8 @@ async function generateGroupRepliesNode(state: typeof GroupChatOrchestrationStat
 
       replies.push({
         agent,
-        content: assistantText,
+        content: assistantText.text,
+        callIds: assistantText.callIds,
         replyKind: 'primary',
       })
     }
@@ -1778,6 +1774,14 @@ async function generateGroupRepliesNode(state: typeof GroupChatOrchestrationStat
 
 async function generateCrossAgentRepliesNode(state: typeof GroupChatOrchestrationState.State) {
   const primaryReplies = state.primaryReplies.length > 0 ? state.primaryReplies : state.replies
+
+  if (!state.providerConfig.allowMultiAgentLinkage) {
+    return {
+      crossReplyPlan: GroupChatCrossReplyPlanSchema.parse({ enabled: false, plans: [], reason: '本次套餐未启用多伙伴联动。' }),
+      replies: primaryReplies,
+      primaryReplies,
+    }
+  }
 
   if (primaryReplies.length === 0) {
     return {
@@ -1885,13 +1889,14 @@ async function generateCrossAgentRepliesNode(state: typeof GroupChatOrchestratio
       signal: state.signal,
     })
 
-    if (!assistantText) {
+    if (!assistantText.text) {
       continue
     }
 
     crossReplies.push({
       agent,
-      content: assistantText,
+      content: assistantText.text,
+      callIds: assistantText.callIds,
       replyKind: 'cross_agent',
       respondToAgentId: plan.respondToAgentId,
       crossReplyReason: plan.angle,
@@ -1960,6 +1965,7 @@ async function checkGroupReplyQualityNode(state: typeof GroupChatOrchestrationSt
     replies: state.replies.map((reply) => ({
       ...reply,
       content: revisionsByAgentId.get(reply.agent.id)?.trim() || reply.content,
+      callIds: revisionsByAgentId.get(reply.agent.id)?.trim() ? [] : reply.callIds,
     })),
   }
 }
@@ -2044,7 +2050,8 @@ async function orchestrateGroupChatReplies(params: {
       quality: result.quality,
     }
   } catch (error) {
-    console.warn('LangGraph group chat orchestration failed', error)
+    if (params.signal.aborted || error instanceof AppError) throw error
+    console.warn('LangGraph group chat orchestration failed')
     const intent = buildFallbackGroupChatIntent({
       agents: params.agents,
       userText: params.userText,
@@ -2078,7 +2085,7 @@ async function orchestrateGroupChatReplies(params: {
 
     for (const agent of selectedAgents) {
       const assistantText = await buildAgentReply({
-        providerConfig: params.providerConfig,
+        providerConfig: { ...params.providerConfig, fallback: true },
         groupChat: params.groupChat,
         agent,
         allAgents: params.agents,
@@ -2103,7 +2110,8 @@ async function orchestrateGroupChatReplies(params: {
 
       replies.push({
         agent,
-        content: assistantText,
+        content: assistantText.text,
+        callIds: assistantText.callIds,
         replyKind: 'primary',
       })
     }
@@ -2146,6 +2154,7 @@ groupChatRoute.post(
   zValidator('json', CreateAgentGroupChatRequestSchema, buildValidationErrorHandler('Invalid group chat create payload')),
   async (c) => {
     const claims = await requireWebAccessToken(c)
+    await assertSubscriptionFeature(c.env, claims.sub, 'supportsGroupChat')
     const payload = c.req.valid('json')
     const db = getDb(c.env.DB)
     const agentIds = dedupeStrings(payload.agentIds).slice(0, 6)
@@ -2197,6 +2206,7 @@ groupChatRoute.post(
   zValidator('json', AddAgentGroupChatMembersRequestSchema, buildValidationErrorHandler('Invalid group chat member payload')),
   async (c) => {
     const claims = await requireWebAccessToken(c)
+    await assertSubscriptionFeature(c.env, claims.sub, 'supportsGroupChat')
     const groupChatId = c.req.param('groupChatId')?.trim()
     const payload = c.req.valid('json')
 
@@ -2349,6 +2359,7 @@ groupChatRoute.post(
   zValidator('json', SendAgentGroupChatMessageRequestSchema, buildValidationErrorHandler('Invalid group chat send payload')),
   async (c) => {
     const claims = await requireWebAccessToken(c)
+    await assertSubscriptionFeature(c.env, claims.sub, 'supportsGroupChat')
     const payload = c.req.valid('json')
     const db = getDb(c.env.DB)
     const env = getApiEnv(c.env)
@@ -2373,6 +2384,30 @@ groupChatRoute.post(
     }
 
     const userText = normalizeText(payload.message, 4000)
+    const provider = resolveBillingProvider(providerConfig.baseURL)
+    const credentialSource = payload.llmConfig ? 'byok' as const : 'platform' as const
+    const operation = await beginBillingOperation(c.env, {
+      userId: claims.sub, sessionId: claims.sid, scene: 'group_chat', provider, model: providerConfig.model, credentialSource,
+      idempotencyKey: c.req.header('Idempotency-Key') ?? crypto.randomUUID(),
+      requestHash: await hashBillingRequest(payload),
+    })
+    c.header('X-Billing-Operation-Id', operation.id)
+    c.header('Cache-Control', 'no-store')
+    requireNewBillingOperation(operation)
+    const billing: BillingFetchContext = { env: c.env, operation, provider, model: providerConfig.model, credentialSource, maxCalls: 20 }
+    providerConfig.billing = billing
+    let delivered = false
+    let resultReference: string | undefined
+    const deliveredCallIds: string[] = []
+    const finishTurn = async () => {
+      if (deliveredCallIds.length) {
+        try { await markMeteredCallsDelivered(billing, deliveredCallIds) }
+        catch { billing.uncertain = true }
+      }
+      return finishMeteredOperation(billing, { success: delivered, delivered, resultReference })
+    }
+    try {
+    providerConfig.allowMultiAgentLinkage = (await getOperationEntitlements(c.env, operation)).supportsMultiAgentLinkage
     const recentMessages = await listAgentGroupChatMessages({
       db,
       userId: claims.sub,
@@ -2476,6 +2511,8 @@ groupChatRoute.post(
         turnIndex,
         metadataJson: JSON.stringify({
           source: 'group_chat_agent',
+          billingOperationId: operation.id,
+          billingCallIds: reply.callIds ?? [],
           selectedBy: 'langgraph_v1',
           model: providerConfig.model,
           wireApi: providerConfig.wireApi,
@@ -2495,6 +2532,12 @@ groupChatRoute.post(
         }),
         nowMs,
       })
+      // Preserve successful delivery if a later reply or group metadata write fails.
+      if (reply.content.trim() && reply.content !== emptyUpstreamMessage && reply.content !== htmlUpstreamMessage) {
+        delivered = true
+        resultReference = `group-turn:${payload.groupChatId}:${userMessageId}`
+        deliveredCallIds.push(...(reply.callIds ?? []))
+      }
       agentMessages.push(agentMessage)
       nextMessageCount += 1
       lastMessageAtMs = nowMs
@@ -2529,12 +2572,17 @@ groupChatRoute.post(
     }
 
     const res = SendAgentGroupChatMessageResponseSchema.parse({
+      operationId: operation.id,
       userMessage: toGroupChatMessageResponse(userMessage),
       agentMessages: agentMessages.map(toGroupChatMessageResponse),
       groupChat: toGroupChatResponse(nextGroupChat),
     })
-
+    await finishTurn()
     return c.json(buildSuccess(res, createApiMeta()))
+    } catch (error) {
+      await finishTurn().catch(() => undefined)
+      throw error
+    }
   },
 )
 

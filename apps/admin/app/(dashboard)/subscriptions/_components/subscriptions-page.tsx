@@ -1,265 +1,29 @@
 "use client"
 
-import { useMemo, useState } from 'react'
-import type {
-  AssignSubscriptionUserRequest,
-  SubscriptionPlanListItem,
-  SubscriptionUserListItem,
-  UserListItem,
-} from '@repo/contracts'
+import { useState } from 'react'
+import { RefreshCw, UserPlus } from 'lucide-react'
 import { Button } from '@repo/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@repo/ui/card'
-import { Label } from '@repo/ui/label'
-import {
-  Pagination,
-  PaginationContent,
-  PaginationEllipsis,
-  PaginationItem,
-  PaginationLink,
-  PaginationNext,
-  PaginationPrevious,
-} from '@repo/ui/pagination'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@repo/ui/select'
-import { Spinner } from '@repo/ui/spinner'
+import { useAdminSubscriptionsPage } from '../hooks/use-admin-subscriptions-page'
+import { AssignSubscriptionSheet, type SubscriptionAction } from '../../subscription-plans/_components/assign-subscription-sheet'
+import { SubscriptionNavigation, subscriptionError } from '../../subscription-plans/_components/subscription-shared'
 import { SubscribedUsersList } from './subscribed-users-list'
 
-type SubscriptionsPageProps = {
-  subscriptions: SubscriptionUserListItem[]
-  users: UserListItem[]
-  plans: SubscriptionPlanListItem[]
-  page: number
-  total: number
-  totalPages: number
-  canPrev: boolean
-  canNext: boolean
-  isLoading: boolean
-  errorMessage: string
-  isAssigningSubscription: boolean
-  onAssignSubscription: (input: AssignSubscriptionUserRequest) => Promise<unknown>
-  onPageChange: (page: number) => void
-  onPrevPage: () => void
-  onNextPage: () => void
-  onRetry: () => void
-}
-
-export function SubscriptionsPage({ subscriptions, users, plans, page, total, totalPages, canPrev, canNext, isLoading, errorMessage, isAssigningSubscription, onAssignSubscription, onPageChange, onPrevPage, onNextPage, onRetry }: SubscriptionsPageProps) {
-  const [selectedUserId, setSelectedUserId] = useState('')
-  const [selectedPlanId, setSelectedPlanId] = useState('')
-  const [feedback, setFeedback] = useState<string | null>(null)
-  const visiblePages = useMemo(() => {
-    if (totalPages <= 5) {
-      return Array.from({ length: totalPages }, (_, index) => index + 1)
-    }
-
-    if (page <= 3) {
-      return [1, 2, 3, 4, 5]
-    }
-
-    if (page >= totalPages - 2) {
-      return [totalPages - 4, totalPages - 3, totalPages - 2, totalPages - 1, totalPages]
-    }
-
-    return [page - 2, page - 1, page, page + 1, page + 2]
-  }, [page, totalPages])
-  const firstVisiblePage = visiblePages[0] ?? 1
-  const lastVisiblePage = visiblePages[visiblePages.length - 1] ?? totalPages
-
-  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    setFeedback(null)
-
-    try {
-      await onAssignSubscription({
-        userId: selectedUserId,
-        planId: selectedPlanId,
-      })
-      setFeedback('订阅已新增。')
-    } catch (error) {
-      setFeedback(error instanceof Error ? error.message : '新增订阅失败。')
-    }
-  }
-
-  return (
-    <div className="flex flex-col gap-6 px-4 py-4 md:px-6 md:py-6">
-      <Card>
-        <CardHeader>
-          <CardTitle>订阅管理</CardTitle>
-          <CardDescription>查看已订阅用户，并为用户分配套餐。</CardDescription>
-        </CardHeader>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>新增订阅</CardTitle>
-          <CardDescription>选择一个用户和一个启用中的套餐，为该用户设置当前订阅。</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form className="grid gap-3 md:grid-cols-[1fr_1fr_auto] md:items-end" onSubmit={handleSubmit}>
-            <div className="grid gap-2">
-              <Label>选择用户</Label>
-              <Select value={selectedUserId} onValueChange={setSelectedUserId} disabled={isAssigningSubscription || users.length === 0}>
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="选择需要订阅的用户" />
-                </SelectTrigger>
-                <SelectContent>
-                  {users.map((user) => (
-                    <SelectItem key={user.id} value={user.id}>
-                      {user.name}（{user.email}）
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="grid gap-2">
-              <Label>选择套餐</Label>
-              <Select value={selectedPlanId} onValueChange={setSelectedPlanId} disabled={isAssigningSubscription || plans.length === 0}>
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="选择要分配的套餐" />
-                </SelectTrigger>
-                <SelectContent>
-                  {plans.map((plan) => (
-                    <SelectItem key={plan.id} value={plan.id}>
-                      {plan.name}（{plan.code}）
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <Button type="submit" disabled={isAssigningSubscription || !selectedUserId || !selectedPlanId}>
-              {isAssigningSubscription ? '新增中...' : '新增订阅'}
-            </Button>
-          </form>
-          {feedback ? <p className="mt-3 text-sm text-muted-foreground">{feedback}</p> : null}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>已订阅用户</CardTitle>
-          <CardDescription>仅展示当前生效的用户订阅关系。</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {errorMessage ? (
-            <div className="flex flex-col gap-3">
-              <p className="text-sm text-destructive">{errorMessage}</p>
-              <div>
-                <Button type="button" variant="outline" onClick={onRetry}>重试</Button>
-              </div>
-            </div>
-          ) : (
-            <Spinner loading={isLoading} label="Loading subscriptions..." className="rounded-md">
-              {subscriptions.length === 0 ? (
-                <div className="text-sm text-muted-foreground">暂无已订阅用户。</div>
-              ) : (
-                <div className="space-y-4">
-                  <SubscribedUsersList subscriptions={subscriptions} />
-                  <div className="flex flex-col gap-3 text-sm sm:flex-row sm:items-center sm:justify-between">
-                    <p className="flex-1 text-muted-foreground">
-                      共 {total} 条 · 第 {page} / {Math.max(totalPages, 1)} 页
-                    </p>
-                    <Pagination className="mx-0 w-auto justify-start sm:justify-end">
-                      <PaginationContent>
-                        <PaginationItem>
-                          <PaginationPrevious
-                            href="#"
-                            text="上一页"
-                            aria-disabled={!canPrev}
-                            className={!canPrev ? 'pointer-events-none opacity-50' : undefined}
-                            onClick={(event) => {
-                              event.preventDefault()
-                              if (canPrev) {
-                                onPrevPage()
-                              }
-                            }}
-                          />
-                        </PaginationItem>
-
-                        {firstVisiblePage > 1 ? (
-                          <>
-                            <PaginationItem>
-                              <PaginationLink
-                                href="#"
-                                onClick={(event) => {
-                                  event.preventDefault()
-                                  onPageChange(1)
-                                }}
-                              >
-                                1
-                              </PaginationLink>
-                            </PaginationItem>
-                            {firstVisiblePage > 2 ? (
-                              <PaginationItem>
-                                <PaginationEllipsis />
-                              </PaginationItem>
-                            ) : null}
-                          </>
-                        ) : null}
-
-                        {visiblePages.map((pageNumber) => (
-                          <PaginationItem key={pageNumber}>
-                            <PaginationLink
-                              href="#"
-                              isActive={pageNumber === page}
-                              onClick={(event) => {
-                                event.preventDefault()
-                                onPageChange(pageNumber)
-                              }}
-                            >
-                              {pageNumber}
-                            </PaginationLink>
-                          </PaginationItem>
-                        ))}
-
-                        {lastVisiblePage < totalPages ? (
-                          <>
-                            {lastVisiblePage < totalPages - 1 ? (
-                              <PaginationItem>
-                                <PaginationEllipsis />
-                              </PaginationItem>
-                            ) : null}
-                            <PaginationItem>
-                              <PaginationLink
-                                href="#"
-                                onClick={(event) => {
-                                  event.preventDefault()
-                                  onPageChange(totalPages)
-                                }}
-                              >
-                                {totalPages}
-                              </PaginationLink>
-                            </PaginationItem>
-                          </>
-                        ) : null}
-
-                        <PaginationItem>
-                          <PaginationNext
-                            href="#"
-                            text="下一页"
-                            aria-disabled={!canNext}
-                            className={!canNext ? 'pointer-events-none opacity-50' : undefined}
-                            onClick={(event) => {
-                              event.preventDefault()
-                              if (canNext) {
-                                onNextPage()
-                              }
-                            }}
-                          />
-                        </PaginationItem>
-                      </PaginationContent>
-                    </Pagination>
-                  </div>
-                </div>
-              )}
-            </Spinner>
-          )}
-        </CardContent>
-      </Card>
-    </div>
-  )
+export function SubscriptionsPage() {
+  const state = useAdminSubscriptionsPage()
+  const [assignment, setAssignment] = useState<{ userId: string; action: SubscriptionAction } | null>(null)
+  const [feedback, setFeedback] = useState('')
+  const assignable = !state.isLoading && !state.error && state.plans.some((plan) => plan.status === 'active')
+  return <div className="mx-auto flex w-full max-w-[1500px] flex-col gap-6 p-4 md:p-6">
+    <header className="flex flex-wrap items-start justify-between gap-4"><div><h1 className="text-2xl font-semibold tracking-tight">用户订阅</h1><p className="mt-2 text-sm leading-6 text-muted-foreground">按用户 ID 或邮箱分配套餐即可使用内含点数，查看到期状态与下次额度更新时间。</p></div><Button disabled={!assignable} onClick={() => { setAssignment({ userId: '', action: 'assign' }); setFeedback('') }}><UserPlus className="size-4" />分配套餐</Button></header>
+    <SubscriptionNavigation active="users" />
+    <section className="space-y-4">
+      <div className="flex items-center justify-between gap-3"><div><h2 className="text-base font-semibold">最近套餐授权</h2><p className="mt-1 text-xs text-muted-foreground">共 {state.total} 位用户；每人显示最近一次授权，包含已到期与已撤销记录。</p></div><Button type="button" variant="ghost" size="sm" disabled={state.isFetching} onClick={() => { void state.refetch() }}><RefreshCw className="size-4" />刷新</Button></div>
+      {feedback ? <p role="status" className="rounded-lg border bg-muted/40 p-3 text-sm">{feedback}</p> : null}
+      {state.error ? <div role="alert" className="rounded-lg border border-destructive/30 p-5 text-sm text-destructive"><p>{subscriptionError(state.error)}</p><Button type="button" variant="outline" className="mt-3" disabled={state.isFetching} onClick={() => { void state.refetch() }}>重新加载</Button></div> : state.isLoading ? <p role="status" className="rounded-lg border py-14 text-center text-sm text-muted-foreground">正在读取用户订阅…</p> : state.subscriptions.length ? <SubscribedUsersList subscriptions={state.subscriptions} plans={state.plans} canAssign={Boolean(assignable)} onManage={(userId, action) => { setAssignment({ userId, action }); setFeedback('') }} /> : <div className="rounded-lg border border-dashed py-14 text-center"><p className="text-sm font-medium">{state.page > 1 ? '这一页暂无记录' : '还没有套餐授权'}</p><p className="mt-2 text-sm text-muted-foreground">通过完整用户 ID 或邮箱查找并分配，不受用户列表分页限制。</p></div>}
+      <div className="flex flex-wrap items-center justify-end gap-3 text-xs text-muted-foreground"><span>第 {state.page} / {Math.max(1, state.totalPages)} 页</span><Button type="button" variant="outline" size="sm" disabled={state.isLoading || state.page <= 1} onClick={() => state.setPage((page) => Math.max(1, page - 1))}>上一页</Button><Button type="button" variant="outline" size="sm" disabled={state.isLoading || state.page >= state.totalPages} onClick={() => state.setPage((page) => page + 1)}>下一页</Button></div>
+      <p className="text-xs leading-6 text-muted-foreground">本期套餐额度包含自动补齐的差额，不是当前剩余余额。提高套餐额度会自动同步有效授权，保留已消费、已预占、原到期日与原额度周期，不补历史周期；降低额度不追回本期点数，后续周期按最新额度执行。其他权益按开通时的配置生效，无需额外领取或重新分配。</p>
+      <p className="text-xs leading-6 text-muted-foreground">立即续期会从现在重开周期，不顺延原到期日；更换、续期或撤销均使旧套餐未用额度失效，充值与独立赠送不受影响。所有操作保留历史，不自动收款或续费。</p>
+    </section>
+    {assignment ? <AssignSubscriptionSheet plans={state.plans} initialUserId={assignment.userId} initialAction={assignment.action} onClose={() => setAssignment(null)} onAssigned={(message) => { setFeedback(message); setAssignment(null) }} /> : null}
+  </div>
 }

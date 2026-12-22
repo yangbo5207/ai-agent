@@ -6,6 +6,7 @@ import type { ApiBindings } from './bindings'
 import { getApiEnv } from './env'
 import { AppError } from './lib/app-error'
 import { createApiMeta } from './lib/api-meta'
+import { subscriptionConstraintError } from './subscription/entitlements'
 import routes from './routes'
 
 const app = new Hono<{ Bindings: ApiBindings }>()
@@ -16,7 +17,8 @@ app.use('*', async (c, next) => {
   const corsMiddleware = cors({
     origin: (origin) => allowedOrigins.has(origin) ? origin : env.ADMIN_ORIGIN,
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'Authorization'],
+    allowHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
+    exposeHeaders: ['X-Billing-Operation-Id'],
   })
 
   return corsMiddleware(c, next)
@@ -24,6 +26,7 @@ app.use('*', async (c, next) => {
 
 app.onError((error, c) => {
   const meta = createApiMeta()
+  error = subscriptionConstraintError(error) ?? error
 
   if (error instanceof AppError) {
     const res = {

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { WebPasswordLoginResponseSchema } from './web-password-login.contract'
+import { GrowthAttributionSchema } from '../growth/growth.contract'
 
 export const WebGithubAuthUrlResponseSchema = z.object({
   url: z.string().url(),
@@ -12,6 +13,7 @@ export type WebGithubAuthUrlResponse = z.infer<
 
 export const WebGithubTicketLoginRequestSchema = z.object({
   ticket: z.string().min(1),
+  attribution: GrowthAttributionSchema.optional(),
 })
 
 export type WebGithubTicketLoginRequest = z.infer<

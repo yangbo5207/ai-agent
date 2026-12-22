@@ -1,73 +1,36 @@
-import { uuidv7 } from 'uuidv7'
-import { Hono, type Context } from 'hono'
+import { Hono } from 'hono'
 import {
   AssignSubscriptionUserRequestSchema,
   AssignSubscriptionUserResponseSchema,
   BizCode,
+  LookupSubscriptionUserQuerySchema,
+  LookupSubscriptionUserResponseSchema,
+  RenewSubscriptionUserRequestSchema,
+  RevokeSubscriptionUserRequestSchema,
   SubscriptionUserListQuerySchema,
   SubscriptionUserListResponseSchema,
   buildSuccess,
 } from '@repo/contracts'
 import { zValidator } from '@hono/zod-validator'
-import { authUnauthorizedError } from '@/auth/errors'
 import { buildValidationErrorHandler } from '@/auth/http'
-import { verifyAccessToken } from '@/auth/jwt'
 import {
-  assignUserSubscriptionPlan,
-  findActiveSubscriptionPlanById,
-  findActiveUserById,
+  findCurrentUserSubscriptionPlan,
+  findSubscriptionTargetUser,
   findSubscriptionUserList,
 } from '@/auth/repository'
 import type { ApiBindings } from '@/bindings'
+import { requireBillingIdentity } from '@/billing/access'
 import { getDb } from '@/db/client'
-import { getApiEnv } from '@/env'
 import { createApiMeta } from '@/lib/api-meta'
 import { AppError } from '@/lib/app-error'
+import { mutateUserSubscription, syncUserSubscription } from '@/subscription/service'
 
 const subscriptionUserRoute = new Hono<{ Bindings: ApiBindings }>()
 
-async function requireAdminOwner(c: Context<{ Bindings: ApiBindings }>) {
-  const authorization = c.req.header('authorization')
-
-  if (!authorization?.startsWith('Bearer ')) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const token = authorization.slice('Bearer '.length).trim()
-
-  if (!token) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const env = getApiEnv(c.env)
-
-  try {
-    const claims = await verifyAccessToken({
-      token,
-      secret: env.JWT_ACCESS_SECRET,
-    })
-
-    if (!claims.roles.includes('admin_owner')) {
-      throw new AppError(BizCode.AUTH_FORBIDDEN, 'Admin owner role required', 403)
-    }
-
-    return claims
-  } catch (error) {
-    if (error instanceof AppError) {
-      throw error
-    }
-
-    throw authUnauthorizedError('Access token is invalid')
-  }
-}
-
-subscriptionUserRoute.get('/list', async (c) => {
-  await requireAdminOwner(c)
-
-  const query = SubscriptionUserListQuerySchema.parse({
-    page: c.req.query('page') ?? 1,
-    pageSize: c.req.query('pageSize') ?? 10,
-  })
+subscriptionUserRoute.get('/list', zValidator('query', SubscriptionUserListQuerySchema, buildValidationErrorHandler('Invalid subscription list query')), async (c) => {
+  await requireBillingIdentity(c, 'admin')
+  await syncUserSubscription(c.env)
+  const query = c.req.valid('query')
   const offset = (query.page - 1) * query.pageSize
   const { items, total } = await findSubscriptionUserList(getDb(c.env.DB), {
     offset,
@@ -84,43 +47,67 @@ subscriptionUserRoute.get('/list', async (c) => {
   return c.json(buildSuccess(res, createApiMeta()))
 })
 
+subscriptionUserRoute.get('/lookup', zValidator('query', LookupSubscriptionUserQuerySchema, buildValidationErrorHandler('Invalid subscription user query')), async (c) => {
+  await requireBillingIdentity(c, 'admin')
+  const db = getDb(c.env.DB)
+  const user = await findSubscriptionTargetUser(db, c.req.valid('query'))
+  if (!user) throw new AppError(BizCode.COMMON_NOT_FOUND, '未找到唯一匹配的用户，请核对用户 ID 或完整邮箱。', 404)
+  await syncUserSubscription(c.env, user.id)
+  const current = await findCurrentUserSubscriptionPlan(db, user.id)
+  const response = LookupSubscriptionUserResponseSchema.parse({ user, current })
+  return c.json(buildSuccess(response, createApiMeta()))
+})
+
 subscriptionUserRoute.post(
   '/assign',
   zValidator('json', AssignSubscriptionUserRequestSchema, buildValidationErrorHandler('Invalid subscription assign payload')),
   async (c) => {
-    const claims = await requireAdminOwner(c)
+    const claims = await requireBillingIdentity(c, 'admin')
     const payload = c.req.valid('json')
     const db = getDb(c.env.DB)
 
-    const user = await findActiveUserById(db, payload.userId)
+    const user = await findSubscriptionTargetUser(db, payload)
 
     if (!user) {
-      throw new AppError(BizCode.COMMON_NOT_FOUND, 'User is not found', 404)
+      throw new AppError(BizCode.COMMON_NOT_FOUND, '未找到唯一匹配的用户，请核对用户 ID 或完整邮箱。', 404)
     }
+    if (user.status !== 'active' || !user.isWebUser) throw new AppError(BizCode.BIZ_RULE_VIOLATION, '只能为正常状态的 Web 用户分配套餐。', 422)
 
-    const plan = await findActiveSubscriptionPlanById(db, payload.planId)
-
-    if (!plan) {
-      throw new AppError(BizCode.COMMON_NOT_FOUND, 'Subscription plan is not found', 404)
-    }
-
-    await assignUserSubscriptionPlan({
-      db,
-      bindingId: uuidv7(),
-      userId: payload.userId,
+    const result = await mutateUserSubscription(c.env, {
+      action: 'assign',
+      userId: user.id,
+      normalizedEmail: payload.email,
       planId: payload.planId,
-      assignedByUserId: claims.sub,
-      nowMs: Date.now(),
+      expectedBindingId: payload.expectedBindingId,
+      expectedBindingStatus: payload.expectedBindingStatus,
+      expectedPlanUpdatedAtMs: payload.expectedPlanUpdatedAtMs,
+      actorUserId: claims.sub,
+      actorSessionId: claims.sid,
+      reason: payload.reason,
+      idempotencyKey: payload.idempotencyKey,
     })
 
     const res = AssignSubscriptionUserResponseSchema.parse({
       success: true,
-      userId: payload.userId,
+      userId: user.id,
       planId: payload.planId,
+      changed: result.changed,
     })
 
     return c.json(buildSuccess(res, createApiMeta()))
   },
 )
+
+subscriptionUserRoute.post('/renew', zValidator('json', RenewSubscriptionUserRequestSchema, buildValidationErrorHandler('Invalid subscription renewal')), async (c) => {
+  const claims = await requireBillingIdentity(c, 'admin')
+  const result = await mutateUserSubscription(c.env, { ...c.req.valid('json'), action: 'renew', actorUserId: claims.sub, actorSessionId: claims.sid })
+  return c.json(buildSuccess(result, createApiMeta()))
+})
+
+subscriptionUserRoute.post('/revoke', zValidator('json', RevokeSubscriptionUserRequestSchema, buildValidationErrorHandler('Invalid subscription revocation')), async (c) => {
+  const claims = await requireBillingIdentity(c, 'admin')
+  const result = await mutateUserSubscription(c.env, { ...c.req.valid('json'), action: 'revoke', actorUserId: claims.sub, actorSessionId: claims.sid })
+  return c.json(buildSuccess(result, createApiMeta()))
+})
 
 export default subscriptionUserRoute

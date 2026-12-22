@@ -9,10 +9,18 @@ import {
   type LocalImageGenerationConfig,
 } from "./local-image-generation-config"
 import { http } from "@/lib/http"
+import { notifyBillingChanged } from "@/components/billing/billing-events"
 
 export type GeneratedImageResult = {
   url: string
   mimeType: string
+}
+
+type ImageGenerationOverrides = Partial<Pick<
+  LocalImageGenerationConfig,
+  "size" | "quality" | "background" | "outputFormat"
+>> & {
+  imageModel?: string
 }
 
 function buildImageUrl(value: string, mimeType = "image/png") {
@@ -35,9 +43,10 @@ export function isImageGenerationConfigReady(config: LocalImageGenerationConfig)
 export async function generateImage(
   config: LocalImageGenerationConfig,
   prompt: string,
-  overrides: Partial<Pick<LocalImageGenerationConfig, "size" | "quality" | "background" | "outputFormat">> = {},
+  overrides: ImageGenerationOverrides = {},
 ): Promise<GeneratedImageResult> {
-  const activeConfig = normalizeLocalImageGenerationConfig({ ...config, ...overrides })
+  const { imageModel, ...generationOverrides } = overrides
+  const activeConfig = normalizeLocalImageGenerationConfig({ ...config, ...generationOverrides })
   const proxyConfig: ImageGenerationProxyRequest["config"] = {
     baseURL: activeConfig.baseURL.trim(),
     apiKey: activeConfig.apiKey.trim(),
@@ -45,6 +54,7 @@ export async function generateImage(
       ? { actorAuthorization: activeConfig.actorAuthorization.trim() }
       : {}),
     model: activeConfig.model.trim(),
+    ...(imageModel?.trim() ? { imageModel: imageModel.trim() } : {}),
     providerApi: activeConfig.providerApi,
     ...(activeConfig.providerApi === "responses"
       ? { reasoningEffort: activeConfig.reasoningEffort }
@@ -55,18 +65,22 @@ export async function generateImage(
     outputFormat: activeConfig.outputFormat,
     ...(activeConfig.providerName.trim() ? { providerName: activeConfig.providerName.trim() } : {}),
   }
-  const response = await http.post<ImageGenerationProxyResponse, ImageGenerationProxyRequest>(
-    "/rpc/image-generation/generate",
-    { prompt, config: proxyConfig },
-  )
+  try {
+    const response = await http.post<ImageGenerationProxyResponse, ImageGenerationProxyRequest>(
+      "/rpc/image-generation/generate",
+      { prompt, config: proxyConfig },
+    )
 
-  if (!response.image) {
-    throw new Error("未能从 API 代理响应中解析到图片结果。")
-  }
+    if (!response.image) {
+      throw new Error("未能从 API 代理响应中解析到图片结果。")
+    }
 
-  return {
-    url: buildImageUrl(response.image, response.mimeType),
-    mimeType: response.mimeType,
+    return {
+      url: buildImageUrl(response.image, response.mimeType),
+      mimeType: response.mimeType,
+    }
+  } finally {
+    notifyBillingChanged()
   }
 }
 

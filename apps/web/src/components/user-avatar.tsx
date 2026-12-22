@@ -1,10 +1,9 @@
 "use client"
 
-import { useEffect, useState } from "react"
 import type { UserProfileResponse } from "@repo/contracts"
 
 import { getAvatarUrl } from "@/lib/avatar-url"
-import { http } from "@/lib/http"
+import { useAuthenticatedImage } from "@/lib/use-authenticated-image"
 
 type UserAvatarProps = {
   user: Pick<UserProfileResponse, "name" | "email" | "avatarKey">
@@ -24,43 +23,7 @@ function getFallbackText(user: UserAvatarProps["user"]) {
 }
 
 export function UserAvatar({ user, size = "md" }: UserAvatarProps) {
-  const [avatarSrc, setAvatarSrc] = useState<string | null>(null)
-  const avatarUrl = getAvatarUrl(user.avatarKey)
-
-  useEffect(() => {
-    let objectUrl: string | null = null
-    let cancelled = false
-
-    async function loadAvatar() {
-      if (!avatarUrl) {
-        setAvatarSrc(null)
-        return
-      }
-
-      try {
-        const blob = await http.getRaw(avatarUrl)
-        objectUrl = URL.createObjectURL(blob)
-
-        if (!cancelled) {
-          setAvatarSrc(objectUrl)
-        }
-      } catch {
-        if (!cancelled) {
-          setAvatarSrc(null)
-        }
-      }
-    }
-
-    void loadAvatar()
-
-    return () => {
-      cancelled = true
-
-      if (objectUrl) {
-        URL.revokeObjectURL(objectUrl)
-      }
-    }
-  }, [avatarUrl])
+  const avatarSrc = useAuthenticatedImage(getAvatarUrl(user.avatarKey))
 
   const className = `${sizeClassNameMap[size]} shrink-0 border border-slate-200 object-cover`
 

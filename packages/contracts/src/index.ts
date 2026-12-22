@@ -74,12 +74,15 @@ export {
   AgentCareSceneSchema,
   AgentCareToneSchema,
   AgentMemorySchema,
+  CreateAgentMemoryRequestSchema,
+  CreateAgentMemoryResponseSchema,
   GenerateAgentCareEventRequestSchema,
   GenerateAgentCareEventResponseSchema,
   MyAgentCompanionDetailResponseSchema,
   MyAgentInboxItemSchema,
   MyAgentInboxResponseSchema,
   MyAgentMemoriesResponseSchema,
+  MyAgentMemoriesQuerySchema,
   MyAgentSummaryResponseSchema,
   UpsertAgentCarePlanRequestSchema,
   UpdateAgentMemoryRequestSchema,
@@ -102,12 +105,15 @@ export type {
   AgentCareScene,
   AgentCareTone,
   AgentMemory,
+  CreateAgentMemoryRequest,
+  CreateAgentMemoryResponse,
   GenerateAgentCareEventRequest,
   GenerateAgentCareEventResponse,
   MyAgentCompanionDetailResponse,
   MyAgentInboxItem,
   MyAgentInboxResponse,
   MyAgentMemoriesResponse,
+  MyAgentMemoriesQuery,
   MyAgentSummaryResponse,
   UpsertAgentCarePlanRequest,
   UpdateAgentMemoryRequest,
@@ -176,6 +182,7 @@ export type {
   SendAgentGroupChatMessageRequest,
   SendAgentGroupChatMessageResponse,
 } from './chat/group-chat.contract'
+export * from './chat/conversation-workspace.contract'
 export {
   CompanionSkillBindingSchema,
   CompanionSkillBindingScopeTypeSchema,
@@ -292,6 +299,14 @@ export type {
   ImageGenerationUploadResponse,
 } from './image-generation/proxy.contract'
 export {
+  HeraHavenImageRequestSchema,
+  HeraHavenImageResponseSchema,
+} from './image-generation/herahaven.contract'
+export type {
+  HeraHavenImageRequest,
+  HeraHavenImageResponse,
+} from './image-generation/herahaven.contract'
+export {
   LlmConnectionWireApiSchema,
   LlmTestConnectionRequestSchema,
   LlmTestConnectionResponseSchema,
@@ -322,9 +337,11 @@ export type {
   CatalogListResponse,
 } from './catalog/list.contract'
 export {
+  UpdateUserProfileRequestSchema,
   UserProfileResponseSchema,
 } from './user/profile.contract'
 export type {
+  UpdateUserProfileRequest,
   UserProfileResponse,
 } from './user/profile.contract'
 export {
@@ -406,6 +423,14 @@ export type {
   SubscriptionPlanListResponse,
 } from './subscription-plan/list.contract'
 export {
+  SubscriptionPlanOverviewItemSchema,
+  SubscriptionOverviewResponseSchema,
+} from './subscription-plan/overview.contract'
+export type {
+  SubscriptionPlanOverviewItem,
+  SubscriptionOverviewResponse,
+} from './subscription-plan/overview.contract'
+export {
   CreateSubscriptionPlanRequestSchema,
   CreateSubscriptionPlanResponseSchema,
 } from './subscription-plan/create.contract'
@@ -425,6 +450,8 @@ export {
 export type {
   DisableSubscriptionPlanRequest,
 } from './subscription-plan/disable.contract'
+export { EnableSubscriptionPlanRequestSchema } from './subscription-plan/enable.contract'
+export type { EnableSubscriptionPlanRequest } from './subscription-plan/enable.contract'
 export {
   DeleteSubscriptionPlanRequestSchema,
 } from './subscription-plan/delete.contract'
@@ -449,6 +476,14 @@ export type {
   AssignSubscriptionUserRequest,
   AssignSubscriptionUserResponse,
 } from './subscription-user/assign.contract'
+export {
+  LookupSubscriptionUserQuerySchema,
+  LookupSubscriptionUserResponseSchema,
+} from './subscription-user/lookup.contract'
+export type {
+  LookupSubscriptionUserQuery,
+  LookupSubscriptionUserResponse,
+} from './subscription-user/lookup.contract'
 export {
   CreateFinancialBillRequestSchema,
   CreateFinancialBillResponseSchema,
@@ -493,3 +528,44 @@ export type {
   OrderDetailRequest,
   OrderDetailResponse,
 } from './order/detail.contract'
+export {
+  DiscoverSortSchema,
+  DiscoverAgentSchema,
+  DiscoverAgentDetailSchema,
+  DiscoverListQuerySchema,
+  DiscoverListResponseSchema,
+  DiscoverFavoriteRequestSchema,
+  DiscoverFavoriteResponseSchema,
+  DiscoverStartResponseSchema,
+} from './agent/discover.contract'
+export type {
+  DiscoverSort,
+  DiscoverAgent,
+  DiscoverAgentDetail,
+  DiscoverListQuery,
+  DiscoverListResponse,
+  DiscoverFavoriteRequest,
+  DiscoverFavoriteResponse,
+  DiscoverStartResponse,
+} from './agent/discover.contract'
+export {
+  CompanionLibraryItemSchema,
+  CompanionLibraryResponseSchema,
+  UpdateCompanionLibraryRequestSchema,
+  UpdateCompanionLibraryResponseSchema,
+  CompanionStartResponseSchema,
+} from './agent/companion-library.contract'
+export type {
+  CompanionLibraryItem,
+  CompanionLibraryResponse,
+  UpdateCompanionLibraryRequest,
+  UpdateCompanionLibraryResponse,
+  CompanionStartResponse,
+} from './agent/companion-library.contract'
+export * from './billing/billing.contract'
+export * from './subscription-user/report.contract'
+export { SubscriptionBindingSchema } from './subscription-plan/overview.contract'
+export type { SubscriptionBinding } from './subscription-plan/overview.contract'
+export * from './subscription-user/lifecycle.contract'
+export * from './growth/growth.contract'
+export * from './auth/web-onboarding.contract'

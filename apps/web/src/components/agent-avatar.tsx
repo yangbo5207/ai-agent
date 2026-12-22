@@ -1,9 +1,7 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
-
 import { getAgentImageUrl } from "@/lib/avatar-url"
-import { http } from "@/lib/http"
+import { useAuthenticatedImage } from "@/lib/use-authenticated-image"
 import { cn } from "@/lib/utils"
 
 type AgentAvatarProps = {
@@ -41,44 +39,7 @@ export function AgentAvatar({
   fallbackClassName,
   imageClassName,
 }: AgentAvatarProps) {
-  const [imageSrc, setImageSrc] = useState<string | null>(null)
-  const imageUrl = useMemo(() => getAgentImageUrl(imageKey ?? null), [imageKey])
-
-  useEffect(() => {
-    let objectUrl: string | null = null
-    let cancelled = false
-
-    async function loadImage() {
-      setImageSrc(null)
-
-      if (!imageUrl) {
-        return
-      }
-
-      try {
-        const blob = await http.getRaw(imageUrl)
-        objectUrl = URL.createObjectURL(blob)
-
-        if (!cancelled) {
-          setImageSrc(objectUrl)
-        }
-      } catch {
-        if (!cancelled) {
-          setImageSrc(null)
-        }
-      }
-    }
-
-    void loadImage()
-
-    return () => {
-      cancelled = true
-
-      if (objectUrl) {
-        URL.revokeObjectURL(objectUrl)
-      }
-    }
-  }, [imageUrl])
+  const imageSrc = useAuthenticatedImage(getAgentImageUrl(imageKey ?? null))
 
   return (
     <span

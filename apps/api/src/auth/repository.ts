@@ -1,5 +1,7 @@
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm'
 import { uuidv7 } from 'uuidv7'
+import type { SubscriptionPlanListItem, SubscriptionUserListItem } from '@repo/contracts'
+import { subscriptionBinding } from '@/subscription/state'
 import type { ApiDb } from '@/db/client'
 import {
   agentCareEvents,
@@ -302,7 +304,6 @@ export async function listUserAgentCompanionsForInbox(
     )
     .where(eq(userAgentCompanions.userId, userId))
     .orderBy(sql`coalesce(${agentConversations.lastMessageAtMs}, ${userAgentCompanions.lastAssistantMessageAtMs}, ${userAgentCompanions.updatedAtMs}) desc, ${userAgentCompanions.id} desc`)
-    .limit(50)
 
   const unreadCareAgentIds = new Set<string>()
 
@@ -316,7 +317,6 @@ export async function listUserAgentCompanionsForInbox(
         .from(agentCareEvents)
         .where(and(
           eq(agentCareEvents.userId, userId),
-          inArray(agentCareEvents.agentId, rows.map((row) => row.id)),
           eq(agentCareEvents.status, 'generated'),
           isNull(agentCareEvents.readAtMs),
         ))
@@ -379,6 +379,7 @@ export type AgentGroupChatMessageRecord = {
 export type AgentGroupChatRecord = {
   id: string
   title: string
+  imageKey: string | null
   summary: string | null
   messageCount: number
   lastMessageAtMs: number | null
@@ -414,6 +415,19 @@ async function listAgentGroupChatMembersForGroups(
   const membersByGroupId = new Map<string, AgentGroupChatMemberRecord[]>()
 
   if (params.groupChatIds.length === 0) {
+    return membersByGroupId
+  }
+
+  // Keep each D1 statement below its bound-parameter limit even when the inbox
+  // contains many conversations; the complete inbox is no longer capped at 50.
+  if (params.groupChatIds.length > 80) {
+    for (let offset = 0; offset < params.groupChatIds.length; offset += 80) {
+      const page = await listAgentGroupChatMembersForGroups(db, {
+        userId: params.userId,
+        groupChatIds: params.groupChatIds.slice(offset, offset + 80),
+      })
+      for (const [id, members] of page) membersByGroupId.set(id, members)
+    }
     return membersByGroupId
   }
 
@@ -469,6 +483,17 @@ async function listLatestAgentGroupChatMessagesForGroups(
     return latestByGroupId
   }
 
+  if (params.groupChatIds.length > 80) {
+    for (let offset = 0; offset < params.groupChatIds.length; offset += 80) {
+      const page = await listLatestAgentGroupChatMessagesForGroups(db, {
+        userId: params.userId,
+        groupChatIds: params.groupChatIds.slice(offset, offset + 80),
+      })
+      for (const [id, message] of page) latestByGroupId.set(id, message)
+    }
+    return latestByGroupId
+  }
+
   const rows = await db
     .select({
       id: agentGroupChatMessages.id,
@@ -487,6 +512,12 @@ async function listLatestAgentGroupChatMessagesForGroups(
     .where(and(
       eq(agentGroupChatMessages.userId, params.userId),
       inArray(agentGroupChatMessages.groupChatId, params.groupChatIds),
+      sql`${agentGroupChatMessages.id} = (
+        SELECT latest.id FROM agent_group_chat_messages latest
+        WHERE latest.user_id = ${params.userId}
+          AND latest.group_chat_id = ${agentGroupChatMessages.groupChatId}
+        ORDER BY latest.created_at_ms DESC, latest.id DESC LIMIT 1
+      )`,
     ))
     .orderBy(sql`${agentGroupChatMessages.createdAtMs} desc, ${agentGroupChatMessages.id} desc`)
 
@@ -520,6 +551,7 @@ export async function listAgentGroupChats(
     .select({
       id: agentGroupChats.id,
       title: agentGroupChats.title,
+      imageKey: agentGroupChats.imageKey,
       summary: agentGroupChats.summary,
       messageCount: agentGroupChats.messageCount,
       lastMessageAtMs: agentGroupChats.lastMessageAtMs,
@@ -529,7 +561,6 @@ export async function listAgentGroupChats(
     .from(agentGroupChats)
     .where(eq(agentGroupChats.userId, userId))
     .orderBy(sql`coalesce(${agentGroupChats.lastMessageAtMs}, ${agentGroupChats.updatedAtMs}) desc, ${agentGroupChats.id} desc`)
-    .limit(50)
 
   const groupChatIds = rows.map((row) => row.id)
   const [membersByGroupId, latestByGroupId] = await Promise.all([
@@ -555,6 +586,7 @@ export async function findAgentGroupChat(
     .select({
       id: agentGroupChats.id,
       title: agentGroupChats.title,
+      imageKey: agentGroupChats.imageKey,
       summary: agentGroupChats.summary,
       messageCount: agentGroupChats.messageCount,
       lastMessageAtMs: agentGroupChats.lastMessageAtMs,
@@ -645,10 +677,11 @@ export async function createAgentGroupChat(params: {
   agentIds: string[]
   nowMs: number
 }) {
-  await params.db.insert(agentGroupChats).values({
+  const group = params.db.insert(agentGroupChats).values({
     id: params.id,
     userId: params.userId,
     title: params.title,
+    imageKey: null,
     summary: null,
     messageCount: 0,
     lastMessageAtMs: null,
@@ -657,7 +690,7 @@ export async function createAgentGroupChat(params: {
   })
 
   if (params.agentIds.length > 0) {
-    await params.db.insert(agentGroupChatMembers).values(params.agentIds.map((agentId, index) => ({
+    await params.db.batch([group, params.db.insert(agentGroupChatMembers).values(params.agentIds.map((agentId, index) => ({
       id: uuidv7(),
       groupChatId: params.id,
       userId: params.userId,
@@ -666,7 +699,9 @@ export async function createAgentGroupChat(params: {
       status: 'active',
       joinedAtMs: params.nowMs,
       removedAtMs: null,
-    })))
+    })))])
+  } else {
+    await group
   }
 }
 
@@ -1356,7 +1391,11 @@ export async function listAgentMemories(params: {
       sourceCreatedAtMs: agentConversationMessages.createdAtMs,
     })
     .from(agentMemories)
-    .leftJoin(agentConversationMessages, eq(agentConversationMessages.id, agentMemories.sourceMessageId))
+    .leftJoin(agentConversationMessages, and(
+      eq(agentConversationMessages.id, agentMemories.sourceMessageId),
+      eq(agentConversationMessages.userId, agentMemories.userId),
+      eq(agentConversationMessages.agentId, agentMemories.agentId),
+    ))
     .where(and(...conditions))
     .orderBy(sql`${agentMemories.updatedAtMs} desc, ${agentMemories.id} desc`)
     .limit(100)
@@ -1368,7 +1407,7 @@ export async function listAgentMemories(params: {
     content: row.content,
     importance: row.importance,
     status: row.status as 'active' | 'disabled' | 'deleted',
-    sourceMessageId: row.sourceMessageId,
+    sourceMessageId: row.sourceRole ? row.sourceMessageId : null,
     sourceMessage: row.sourceMessageId && row.sourceRole && row.sourceContent && typeof row.sourceCreatedAtMs === 'number'
       ? {
           id: row.sourceMessageId,
@@ -1420,7 +1459,11 @@ export async function findAgentMemory(params: {
       sourceCreatedAtMs: agentConversationMessages.createdAtMs,
     })
     .from(agentMemories)
-    .leftJoin(agentConversationMessages, eq(agentConversationMessages.id, agentMemories.sourceMessageId))
+    .leftJoin(agentConversationMessages, and(
+      eq(agentConversationMessages.id, agentMemories.sourceMessageId),
+      eq(agentConversationMessages.userId, agentMemories.userId),
+      eq(agentConversationMessages.agentId, agentMemories.agentId),
+    ))
     .where(and(
       eq(agentMemories.id, params.memoryId),
       eq(agentMemories.userId, params.userId),
@@ -1440,7 +1483,7 @@ export async function findAgentMemory(params: {
     content: row.content,
     importance: row.importance,
     status: row.status as 'active' | 'disabled' | 'deleted',
-    sourceMessageId: row.sourceMessageId,
+    sourceMessageId: row.sourceRole ? row.sourceMessageId : null,
     sourceMessage: row.sourceMessageId && row.sourceRole && row.sourceContent && typeof row.sourceCreatedAtMs === 'number'
       ? {
           id: row.sourceMessageId,
@@ -1502,6 +1545,7 @@ export async function updateAgentMemory(params: {
       eq(agentMemories.id, params.memoryId),
       eq(agentMemories.userId, params.userId),
       eq(agentMemories.agentId, params.agentId),
+      sql`${agentMemories.status} != 'deleted'`,
     ))
 }
 
@@ -2177,6 +2221,7 @@ export async function insertOauthLoginTicket(params: {
   userId: string
   applicationId: string
   provider: 'github' | 'google'
+  isNewUser?: boolean
   createdAtMs: number
   expiresAtMs: number
 }): Promise<void> {
@@ -2186,6 +2231,7 @@ export async function insertOauthLoginTicket(params: {
     userId: params.userId,
     applicationId: params.applicationId,
     provider: params.provider,
+    isNewUser: params.isNewUser ? 1 : 0,
     createdAtMs: params.createdAtMs,
     expiresAtMs: params.expiresAtMs,
     usedAtMs: null,
@@ -2202,6 +2248,7 @@ export async function consumeOauthLoginTicket(params: {
   userId: string
   applicationId: string
   expiresAtMs: number
+  isNewUser: number
 } | null> {
   const row = await params.db
     .update(oauthLoginTickets)
@@ -2216,6 +2263,7 @@ export async function consumeOauthLoginTicket(params: {
     )
     .returning({
       ticketId: oauthLoginTickets.id,
+      isNewUser: oauthLoginTickets.isNewUser,
       userId: oauthLoginTickets.userId,
       applicationId: oauthLoginTickets.applicationId,
       expiresAtMs: oauthLoginTickets.expiresAtMs,
@@ -2700,23 +2748,7 @@ export async function deleteRole(params: {
     .where(eq(roles.id, params.roleId))
 }
 
-export async function listSubscriptionPlans(db: ApiDb): Promise<Array<{
-  id: string
-  code: string
-  name: string
-  description: string | null
-  price: string
-  billingPeriod: 'month' | 'year' | 'one_time'
-  maxAgents: number
-  supportsGroupChat: boolean
-  supportsMultiAgentLinkage: boolean
-  supportsDiscoverSquare: boolean
-  supportsAgentTimeEvolution: boolean
-  status: 'active' | 'disabled' | 'deleted'
-  createdAtMs: number
-  updatedAtMs: number
-  deletedAtMs: number | null
-}>> {
+export async function listSubscriptionPlans(db: ApiDb): Promise<SubscriptionPlanListItem[]> {
   const rows = await db
     .select({
       id: subscriptionPlans.id,
@@ -2726,6 +2758,10 @@ export async function listSubscriptionPlans(db: ApiDb): Promise<Array<{
       price: subscriptionPlans.price,
       billingPeriod: subscriptionPlans.billingPeriod,
       maxAgents: subscriptionPlans.maxAgents,
+      includedCreditUnits: subscriptionPlans.includedCreditUnits,
+      durationDays: subscriptionPlans.durationDays,
+      grantIntervalDays: subscriptionPlans.grantIntervalDays,
+      allowedModelsJson: subscriptionPlans.allowedModelsJson,
       supportsGroupChat: subscriptionPlans.supportsGroupChat,
       supportsMultiAgentLinkage: subscriptionPlans.supportsMultiAgentLinkage,
       supportsDiscoverSquare: subscriptionPlans.supportsDiscoverSquare,
@@ -2741,6 +2777,7 @@ export async function listSubscriptionPlans(db: ApiDb): Promise<Array<{
 
   return rows.map((row) => ({
     ...row,
+    allowedModels: JSON.parse(row.allowedModelsJson) as Array<{ provider: string; model: string }>,
     billingPeriod: row.billingPeriod as 'month' | 'year' | 'one_time',
     supportsGroupChat: row.supportsGroupChat === 1,
     supportsMultiAgentLinkage: row.supportsMultiAgentLinkage === 1,
@@ -2748,6 +2785,32 @@ export async function listSubscriptionPlans(db: ApiDb): Promise<Array<{
     supportsAgentTimeEvolution: row.supportsAgentTimeEvolution === 1,
     status: row.status as 'active' | 'disabled' | 'deleted',
   }))
+}
+
+const subscriptionAllowanceColumns = {
+  catalogCreditUnits: sql<number | null>`(SELECT included_credit_units FROM subscription_plans WHERE id=${userSubscriptionBindings.subscriptionPlanId})`,
+  latestAllowanceUnits: sql<number | null>`(SELECT units FROM credit_grants WHERE subscription_binding_id=${userSubscriptionBindings.id} AND source='subscription' ORDER BY period_start_at_ms DESC LIMIT 1)`,
+  latestAllowancePeriodStartAtMs: sql<number | null>`(SELECT period_start_at_ms FROM credit_grants WHERE subscription_binding_id=${userSubscriptionBindings.id} AND source='subscription' ORDER BY period_start_at_ms DESC LIMIT 1)`,
+}
+
+export async function findCurrentUserSubscriptionPlan(db: ApiDb, userId: string) {
+  const row = await db
+    .select({
+      bindingId: userSubscriptionBindings.id,
+      planSnapshotJson: userSubscriptionBindings.planSnapshotJson,
+      status: userSubscriptionBindings.status,
+      expiresAtMs: userSubscriptionBindings.expiresAtMs,
+      creditStartAtMs: userSubscriptionBindings.creditStartAtMs,
+      assignedAtMs: userSubscriptionBindings.assignedAtMs,
+      ...subscriptionAllowanceColumns,
+    })
+    .from(userSubscriptionBindings)
+    .where(eq(userSubscriptionBindings.userId, userId))
+    .orderBy(sql`${userSubscriptionBindings.assignedAtMs} desc, ${userSubscriptionBindings.id} desc`)
+    .limit(1)
+    .get()
+
+  return row ? subscriptionBinding(row) : null
 }
 
 export async function createSubscriptionPlan(params: {
@@ -2759,6 +2822,10 @@ export async function createSubscriptionPlan(params: {
   price: string
   billingPeriod: 'month' | 'year' | 'one_time'
   maxAgents: number
+  includedCreditUnits: number
+  durationDays: number | null
+  grantIntervalDays: number | null
+  allowedModels: Array<{ provider: string; model: string }>
   supportsGroupChat: boolean
   supportsMultiAgentLinkage: boolean
   supportsDiscoverSquare: boolean
@@ -2773,6 +2840,10 @@ export async function createSubscriptionPlan(params: {
     price: params.price,
     billingPeriod: params.billingPeriod,
     maxAgents: params.maxAgents,
+    includedCreditUnits: params.includedCreditUnits,
+    durationDays: params.durationDays,
+    grantIntervalDays: params.grantIntervalDays,
+    allowedModelsJson: JSON.stringify(params.allowedModels),
     supportsGroupChat: params.supportsGroupChat ? 1 : 0,
     supportsMultiAgentLinkage: params.supportsMultiAgentLinkage ? 1 : 0,
     supportsDiscoverSquare: params.supportsDiscoverSquare ? 1 : 0,
@@ -2792,13 +2863,17 @@ export async function updateSubscriptionPlan(params: {
   price: string
   billingPeriod: 'month' | 'year' | 'one_time'
   maxAgents: number
+  includedCreditUnits: number
+  durationDays: number | null
+  grantIntervalDays: number | null
+  allowedModels: Array<{ provider: string; model: string }>
   supportsGroupChat: boolean
   supportsMultiAgentLinkage: boolean
   supportsDiscoverSquare: boolean
   supportsAgentTimeEvolution: boolean
   nowMs: number
-}): Promise<void> {
-  await params.db
+}): Promise<{ id: string; updatedAtMs: number } | null> {
+  const updated = await params.db
     .update(subscriptionPlans)
     .set({
       name: params.name,
@@ -2806,42 +2881,64 @@ export async function updateSubscriptionPlan(params: {
       price: params.price,
       billingPeriod: params.billingPeriod,
       maxAgents: params.maxAgents,
+      includedCreditUnits: params.includedCreditUnits,
+      durationDays: params.durationDays,
+      grantIntervalDays: params.grantIntervalDays,
+      allowedModelsJson: JSON.stringify(params.allowedModels),
       supportsGroupChat: params.supportsGroupChat ? 1 : 0,
       supportsMultiAgentLinkage: params.supportsMultiAgentLinkage ? 1 : 0,
       supportsDiscoverSquare: params.supportsDiscoverSquare ? 1 : 0,
       supportsAgentTimeEvolution: params.supportsAgentTimeEvolution ? 1 : 0,
-      updatedAtMs: params.nowMs,
+      updatedAtMs: sql`MAX(${subscriptionPlans.updatedAtMs}+1,${params.nowMs})`,
     })
-    .where(eq(subscriptionPlans.id, params.planId))
+    .where(and(eq(subscriptionPlans.id, params.planId), sql`${subscriptionPlans.status} != 'deleted'`))
+    .returning({ id: subscriptionPlans.id, updatedAtMs: subscriptionPlans.updatedAtMs })
+  return updated[0] ?? null
 }
 
 export async function disableSubscriptionPlan(params: {
   db: ApiDb
   planId: string
   nowMs: number
-}): Promise<void> {
-  await params.db
+}): Promise<boolean> {
+  const updated = await params.db
     .update(subscriptionPlans)
     .set({
       status: 'disabled',
-      updatedAtMs: params.nowMs,
+      updatedAtMs: sql`MAX(${subscriptionPlans.updatedAtMs}+1,${params.nowMs})`,
     })
-    .where(eq(subscriptionPlans.id, params.planId))
+    .where(and(eq(subscriptionPlans.id, params.planId), sql`${subscriptionPlans.status} != 'deleted'`))
+    .returning({ id: subscriptionPlans.id })
+  return updated.length > 0
+}
+
+export async function enableSubscriptionPlan(params: {
+  db: ApiDb
+  planId: string
+  nowMs: number
+}): Promise<boolean> {
+  const updated = await params.db.update(subscriptionPlans)
+    .set({ status: 'active', updatedAtMs: sql`MAX(${subscriptionPlans.updatedAtMs}+1,${params.nowMs})` })
+    .where(and(eq(subscriptionPlans.id, params.planId), sql`${subscriptionPlans.status} != 'deleted'`))
+    .returning({ id: subscriptionPlans.id })
+  return updated.length > 0
 }
 
 export async function deleteSubscriptionPlan(params: {
   db: ApiDb
   planId: string
   nowMs: number
-}): Promise<void> {
-  await params.db
+}): Promise<boolean> {
+  const updated = await params.db
     .update(subscriptionPlans)
     .set({
       status: 'deleted',
-      updatedAtMs: params.nowMs,
+      updatedAtMs: sql`MAX(${subscriptionPlans.updatedAtMs}+1,${params.nowMs})`,
       deletedAtMs: params.nowMs,
     })
-    .where(eq(subscriptionPlans.id, params.planId))
+    .where(and(eq(subscriptionPlans.id, params.planId), sql`${subscriptionPlans.status} != 'deleted'`))
+    .returning({ id: subscriptionPlans.id })
+  return updated.length > 0
 }
 
 export async function findSubscriptionUserList(
@@ -2851,26 +2948,15 @@ export async function findSubscriptionUserList(
     limit: number
   },
 ): Promise<{
-  items: Array<{
-    id: string
-    userId: string
-    userName: string
-    userEmail: string
-    userStatus: 'active' | 'suspended' | 'deleted'
-    planId: string
-    planCode: string
-    planName: string
-    planPrice: string
-    planBillingPeriod: 'month' | 'year' | 'one_time'
-    assignedAtMs: number
-    assignedByUserId: string | null
-  }>
+  items: SubscriptionUserListItem[]
   total: number
 }> {
+  const latest = sql`NOT EXISTS (SELECT 1 FROM user_subscription_bindings newer WHERE newer.user_id=${userSubscriptionBindings.userId}
+    AND (newer.assigned_at_ms>${userSubscriptionBindings.assignedAtMs} OR (newer.assigned_at_ms=${userSubscriptionBindings.assignedAtMs} AND newer.id>${userSubscriptionBindings.id})))`
   const totalRow = await db
     .select({ total: sql<number>`count(*)` })
     .from(userSubscriptionBindings)
-    .where(eq(userSubscriptionBindings.status, 'active'))
+    .where(latest)
     .get()
 
   const total = Number(totalRow?.total ?? 0)
@@ -2879,33 +2965,36 @@ export async function findSubscriptionUserList(
     .select({
       id: userSubscriptionBindings.id,
       userId: users.id,
-      userName: sql<string>`COALESCE(${users.displayName}, ${userEmails.email})`,
+      userName: sql<string>`COALESCE(${users.displayName}, ${userEmails.email}, ${users.id})`,
       userEmail: userEmails.email,
       userStatus: users.status,
-      planId: subscriptionPlans.id,
-      planCode: subscriptionPlans.code,
-      planName: subscriptionPlans.name,
-      planPrice: subscriptionPlans.price,
-      planBillingPeriod: subscriptionPlans.billingPeriod,
+      bindingId: userSubscriptionBindings.id,
+      planSnapshotJson: userSubscriptionBindings.planSnapshotJson,
+      status: userSubscriptionBindings.status,
+      expiresAtMs: userSubscriptionBindings.expiresAtMs,
+      creditStartAtMs: userSubscriptionBindings.creditStartAtMs,
       assignedAtMs: userSubscriptionBindings.assignedAtMs,
       assignedByUserId: userSubscriptionBindings.assignedByUserId,
+      ...subscriptionAllowanceColumns,
     })
     .from(userSubscriptionBindings)
     .innerJoin(users, eq(users.id, userSubscriptionBindings.userId))
-    .innerJoin(userEmails, eq(userEmails.id, users.primaryEmailId))
-    .innerJoin(subscriptionPlans, eq(subscriptionPlans.id, userSubscriptionBindings.subscriptionPlanId))
-    .where(eq(userSubscriptionBindings.status, 'active'))
+    .leftJoin(userEmails, eq(userEmails.id, users.primaryEmailId))
+    .where(latest)
     .orderBy(sql`${userSubscriptionBindings.assignedAtMs} desc, ${userSubscriptionBindings.id} desc`)
     .limit(params.limit)
     .offset(params.offset)
 
   return {
     total,
-    items: rows.map((row) => ({
-      ...row,
-      userStatus: row.userStatus as 'active' | 'suspended' | 'deleted',
-      planBillingPeriod: row.planBillingPeriod as 'month' | 'year' | 'one_time',
-    })),
+    items: rows.map((row) => {
+      const current = subscriptionBinding(row)
+      return { ...row, userStatus: row.userStatus as 'active' | 'suspended' | 'deleted',
+        status: current.status, expiresAtMs: current.expiresAtMs, creditStartAtMs: current.creditStartAtMs,
+        nextGrantAtMs: current.nextGrantAtMs, includedCreditUnits: current.plan.includedCreditUnits,
+        planId: current.plan.id, planCode: current.plan.code, planName: current.plan.name,
+        planPrice: current.plan.price, planBillingPeriod: current.plan.billingPeriod }
+    }),
   }
 }
 
@@ -2937,43 +3026,25 @@ export async function findActiveSubscriptionPlanById(
   return row ?? null
 }
 
-export async function assignUserSubscriptionPlan(params: {
-  db: ApiDb
-  bindingId: string
-  userId: string
-  planId: string
-  assignedByUserId: string
-  nowMs: number
-}): Promise<void> {
-  const currentBinding = await params.db
-    .select({ id: userSubscriptionBindings.id, planId: userSubscriptionBindings.subscriptionPlanId })
-    .from(userSubscriptionBindings)
-    .where(and(eq(userSubscriptionBindings.userId, params.userId), eq(userSubscriptionBindings.status, 'active')))
-    .limit(1)
-    .get()
-
-  if (currentBinding?.planId === params.planId) {
-    return
-  }
-
-  await params.db.batch([
-    params.db
-      .update(userSubscriptionBindings)
-      .set({
-        status: 'revoked',
-        revokedAtMs: params.nowMs,
-      })
-      .where(and(eq(userSubscriptionBindings.userId, params.userId), eq(userSubscriptionBindings.status, 'active'))),
-    params.db.insert(userSubscriptionBindings).values({
-      id: params.bindingId,
-      userId: params.userId,
-      subscriptionPlanId: params.planId,
-      status: 'active',
-      assignedAtMs: params.nowMs,
-      assignedByUserId: params.assignedByUserId,
-      revokedAtMs: null,
-    }),
-  ])
+export async function findSubscriptionTargetUser(db: ApiDb, target: { userId?: string; email?: string }) {
+  if (Boolean(target.userId) === Boolean(target.email)) return null
+  const matched = await db.select({
+    id: users.id,
+    name: sql<string>`COALESCE(${users.displayName}, ${userEmails.email}, ${users.id})`,
+    email: userEmails.email,
+    status: users.status,
+    isWebUser: sql<number>`EXISTS (
+      SELECT 1 FROM user_role_bindings b JOIN roles r ON r.id=b.role_id JOIN applications a ON a.id=r.application_id
+      WHERE b.user_id=${users.id} AND b.status='active' AND r.status='active' AND a.code='web' AND a.status='active'
+    )`,
+  }).from(users).leftJoin(userEmails, eq(userEmails.id, users.primaryEmailId))
+    .where(target.userId ? eq(users.id, target.userId) : sql`EXISTS (
+      SELECT 1 FROM user_emails e WHERE e.user_id=${users.id} AND lower(e.normalized_email)=${target.email!.trim().toLowerCase()}
+    )`).limit(2)
+  // Refuse an ambiguous legacy email instead of assigning a plan to an arbitrary match.
+  if (matched.length !== 1) return null
+  const user = matched[0]!
+  return { ...user, status: user.status as 'active' | 'suspended' | 'deleted', isWebUser: !!user.isWebUser }
 }
 
 export async function createFinancialBill(params: {

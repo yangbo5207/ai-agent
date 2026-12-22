@@ -213,6 +213,20 @@ function toSkillSessionRecord(row: typeof skillSessions.$inferSelect): SkillSess
   }
 }
 
+export type SkillSessionWithAgentRecord = SkillSessionRecord & { agentId: string | null }
+
+function toSkillSessionWithAgent(row: {
+  session: typeof skillSessions.$inferSelect
+  conversationAgentId: string | null
+}): SkillSessionWithAgentRecord {
+  const session = toSkillSessionRecord(row.session)
+  return {
+    ...session,
+    agentId: session.scopeType === 'agent' ? session.scopeId
+      : session.scopeType === 'conversation' ? row.conversationAgentId : null,
+  }
+}
+
 async function expireSkillSessionsForUser(params: {
   db: ApiDb
   userId: string
@@ -238,8 +252,13 @@ export async function findSkillSessionById(params: {
   sessionId: string
 }) {
   const row = await params.db
-    .select()
+    .select({ session: skillSessions, conversationAgentId: agentConversations.agentId })
     .from(skillSessions)
+    .leftJoin(agentConversations, and(
+      eq(skillSessions.scopeType, 'conversation'),
+      eq(agentConversations.id, skillSessions.scopeId),
+      eq(agentConversations.userId, skillSessions.userId),
+    ))
     .where(and(
       eq(skillSessions.id, params.sessionId),
       eq(skillSessions.userId, params.userId),
@@ -247,7 +266,7 @@ export async function findSkillSessionById(params: {
     .limit(1)
     .get()
 
-  return row ? toSkillSessionRecord(row) : null
+  return row ? toSkillSessionWithAgent(row) : null
 }
 
 export async function findProcessedSkillSessionTurn(params: {
@@ -466,8 +485,13 @@ export async function listSkillSessionsForUser(params: {
   await expireSkillSessionsForUser(params)
 
   const rows = await params.db
-    .select()
+    .select({ session: skillSessions, conversationAgentId: agentConversations.agentId })
     .from(skillSessions)
+    .leftJoin(agentConversations, and(
+      eq(skillSessions.scopeType, 'conversation'),
+      eq(agentConversations.id, skillSessions.scopeId),
+      eq(agentConversations.userId, skillSessions.userId),
+    ))
     .where(params.activeOnly
       ? and(
           eq(skillSessions.userId, params.userId),
@@ -477,5 +501,5 @@ export async function listSkillSessionsForUser(params: {
     .orderBy(desc(skillSessions.updatedAtMs), desc(skillSessions.id))
     .limit(params.limit)
 
-  return rows.map(toSkillSessionRecord)
+  return rows.map(toSkillSessionWithAgent)
 }

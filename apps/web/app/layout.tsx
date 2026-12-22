@@ -14,10 +14,10 @@ const geistMono = localFont({
 
 export const metadata: Metadata = {
   title: {
-    default: "电子伴侣",
-    template: "%s · 电子伴侣",
+    default: "Companion · 陪伴空间",
+    template: "%s · Companion",
   },
-  description: "AI Agent companion workspace",
+  description: "认识有个性的 AI 伙伴，聊日常、共创故事，留下属于你们的记忆。",
 };
 
 export default function RootLayout({

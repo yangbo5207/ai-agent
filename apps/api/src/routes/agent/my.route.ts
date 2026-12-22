@@ -1,11 +1,13 @@
 import { uuidv7 } from 'uuidv7'
 import { ChatPromptTemplate } from '@langchain/core/prompts'
 import { ChatOpenAI } from '@langchain/openai'
-import { Hono, type Context } from 'hono'
+import { Hono } from 'hono'
 import {
   BizCode,
   AgentCareEventsResponseSchema,
   AgentCarePlanResponseSchema,
+  CreateAgentMemoryRequestSchema,
+  CreateAgentMemoryResponseSchema,
   CreateMyAgentCompanionRequestSchema,
   CreateMyAgentCompanionResponseSchema,
   GeneratedMyAgentCompanionDraftSchema,
@@ -14,6 +16,7 @@ import {
   GenerateAgentCareEventRequestSchema,
   GenerateAgentCareEventResponseSchema,
   MyAgentMemoriesResponseSchema,
+  MyAgentMemoriesQuerySchema,
   MyAgentCompanionDetailResponseSchema,
   MyAgentInboxResponseSchema,
   MyAgentSummaryResponseSchema,
@@ -27,9 +30,8 @@ import {
   type GenerateMyAgentCompanionDraftRequest,
 } from '@repo/contracts'
 import { zValidator } from '@hono/zod-validator'
-import { authUnauthorizedError } from '@/auth/errors'
 import { buildValidationErrorHandler } from '@/auth/http'
-import { verifyAccessToken } from '@/auth/jwt'
+import { requireWebAccessToken } from '@/auth/web-access'
 import {
   createUserAgentCompanion,
   findAgentCareEvent,
@@ -41,7 +43,7 @@ import {
   getUserAgentCompanionSummary,
   insertAgentCareEvent,
   insertAgentConversationMessage,
-  listAgentMemories,
+  insertAgentMemory,
   listAgentCareEvents,
   listUserAgentCompanionsForInbox,
   updateAgentMemory,
@@ -50,12 +52,25 @@ import {
   upsertAgentCarePlan,
   updateUserAgentCompanion,
 } from '@/auth/repository'
+import { listAgentMemoryPage } from '@/auth/memory-library.repository'
 import type { ApiBindings } from '@/bindings'
+import { beginBillingOperation } from '@/billing/service'
+import {
+  createMeteredFetch,
+  finishMeteredOperation,
+  hashBillingRequest,
+  markLatestMeteredCallDelivered,
+  requireNewBillingOperation,
+  resolveBillingProvider,
+  type BillingFetchContext,
+} from '@/billing/metered-fetch'
+import { loadBillingJson, storeBillingJson } from '@/billing/result-storage'
 import { getDb } from '@/db/client'
 import { getApiEnv } from '@/env'
 import { createApiMeta } from '@/lib/api-meta'
 import { AppError } from '@/lib/app-error'
 import { assertAgentImageFile, buildAgentImageKey } from '@/lib/avatar-storage'
+import { assertCanCreateCompanion, assertSubscriptionFeature } from '@/subscription/entitlements'
 
 const myAgentRoute = new Hono<{ Bindings: ApiBindings }>()
 
@@ -65,6 +80,7 @@ type AgentDraftProviderConfig = {
   model: string
   wireApi: 'chat_completions' | 'responses'
   reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high'
+  billing?: BillingFetchContext
 }
 
 const agentDraftCreativeDirections = [
@@ -129,8 +145,13 @@ function buildAgentDraftModel(config: AgentDraftProviderConfig) {
     model: config.model,
     apiKey: config.apiKey,
     useResponsesApi: config.wireApi === 'responses',
+    maxRetries: 0,
+    maxTokens: 4096,
     configuration: {
       baseURL: config.baseURL.replace(/\/$/, ''),
+      ...(config.billing ? { fetch: createMeteredFetch({
+        context: config.billing, phase: 'companion_draft', billable: true, maxOutputTokens: 4096,
+      }) } : {}),
     },
     ...(config.reasoningEffort ? { reasoning: { effort: config.reasoningEffort } } : {}),
     ...(config.wireApi === 'responses' ? { zdrEnabled: true } : {}),
@@ -168,17 +189,22 @@ async function generateAgentDraft(params: {
         creativeDirection,
       }, params.signal ? { signal: params.signal } : undefined)
 
-      return GeneratedMyAgentCompanionDraftSchema.parse(result)
+      const draft = GeneratedMyAgentCompanionDraftSchema.parse(result)
+      if (params.providerConfig.billing) {
+        await markLatestMeteredCallDelivered(params.providerConfig.billing, 'companion_draft')
+      }
+      return draft
     } catch (error) {
+      if (error instanceof AppError || params.signal?.aborted) throw error
       lastError = error
     }
   }
 
-  console.warn('Agent companion draft generation failed', lastError)
+  console.warn('Agent companion draft generation failed', { name: lastError instanceof Error ? lastError.name : 'UnknownError' })
   throw new AppError(
     BizCode.SYSTEM_UPSTREAM_TIMEOUT,
     lastError instanceof Error
-      ? `Agent 配置生成失败：${lastError.message.slice(0, 500)}`
+      ? `Agent 配置生成失败：${lastError.message.replaceAll(params.providerConfig.apiKey, '[redacted]').slice(0, 500)}`
       : 'Agent 配置生成失败，请检查 LLM 配置。',
     504,
   )
@@ -472,31 +498,6 @@ function toCareEventResponse(event: {
   return event
 }
 
-async function requireWebAccessToken(c: Context<{ Bindings: ApiBindings }>) {
-  const authorization = c.req.header('authorization')
-
-  if (!authorization?.startsWith('Bearer ')) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const token = authorization.slice('Bearer '.length).trim()
-
-  if (!token) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const env = getApiEnv(c.env)
-
-  try {
-    return await verifyAccessToken({
-      token,
-      secret: env.JWT_ACCESS_SECRET,
-      expectedApp: 'web',
-    })
-  } catch {
-    throw authUnauthorizedError('Access token is invalid')
-  }
-}
 
 myAgentRoute.get('/summary', async (c) => {
   const claims = await requireWebAccessToken(c)
@@ -592,21 +593,43 @@ myAgentRoute.post(
     buildValidationErrorHandler('Invalid agent companion generation payload'),
   ),
   async (c) => {
-    await requireWebAccessToken(c)
+    const claims = await requireWebAccessToken(c)
 
     const payload = c.req.valid('json')
     const providerConfig = resolveAgentDraftProviderConfig({
       payload,
       env: getApiEnv(c.env),
     })
-    const draft = await generateAgentDraft({
-      providerConfig,
-      brief: payload.brief ?? '',
-      signal: c.req.raw.signal,
+    const provider = resolveBillingProvider(providerConfig.baseURL)
+    const credentialSource = payload.llmConfig ? 'byok' as const : 'platform' as const
+    const operation = await beginBillingOperation(c.env, {
+      userId: claims.sub, sessionId: claims.sid, scene: 'companion_draft', provider, model: providerConfig.model, credentialSource,
+      idempotencyKey: c.req.header('Idempotency-Key') ?? crypto.randomUUID(),
+      requestHash: await hashBillingRequest(payload),
     })
-    const res = GenerateMyAgentCompanionDraftResponseSchema.parse({ draft })
-
-    return c.json(buildSuccess(res, createApiMeta()))
+    c.header('X-Billing-Operation-Id', operation.id)
+    if (operation.replay && operation.resultReference) {
+      const saved = JSON.parse(operation.resultReference) as { kind?: string; key?: string }
+      if (saved.kind === 'companion-draft' && saved.key) {
+        const res = GenerateMyAgentCompanionDraftResponseSchema.parse(await loadBillingJson(c.env, claims.sub, operation.id, saved.key))
+        return c.json(buildSuccess(res, createApiMeta()))
+      }
+    }
+    requireNewBillingOperation(operation)
+    const billing: BillingFetchContext = { env: c.env, operation, provider, model: providerConfig.model,
+      credentialSource, maxCalls: 3, maxInputBytes: 40000 }
+    providerConfig.billing = billing
+    try {
+      const draft = await generateAgentDraft({ providerConfig, brief: payload.brief ?? '', signal: c.req.raw.signal })
+      const res = GenerateMyAgentCompanionDraftResponseSchema.parse({ draft })
+      const key = await storeBillingJson(c.env, claims.sub, operation.id, res)
+      await finishMeteredOperation(billing, { success: true, delivered: true,
+        resultReference: JSON.stringify({ kind: 'companion-draft', key }) })
+      return c.json(buildSuccess(res, createApiMeta()))
+    } catch (error) {
+      await finishMeteredOperation(billing, { success: false, delivered: false })
+      throw error
+    }
   },
 )
 
@@ -623,6 +646,9 @@ myAgentRoute.post(
     const agentId = uuidv7()
     const defaultPrompt = buildDefaultAgentPrompt(payload)
     const imageKey = payload.imageKey?.trim() || null
+
+    await assertCanCreateCompanion(c.env, claims.sub)
+    if (payload.visibility === 'public') await assertSubscriptionFeature(c.env, claims.sub, 'supportsDiscoverSquare')
 
     if (imageKey && !isUserAgentImageKey(claims.sub, imageKey)) {
       throw new AppError(BizCode.AUTH_FORBIDDEN, 'Agent image access is forbidden', 403)
@@ -656,33 +682,72 @@ myAgentRoute.post(
   },
 )
 
-myAgentRoute.get('/:agentId/memories', async (c) => {
-  const claims = await requireWebAccessToken(c)
-  const agentId = c.req.param('agentId')?.trim()
+myAgentRoute.get(
+  '/:agentId/memories',
+  zValidator('query', MyAgentMemoriesQuerySchema, buildValidationErrorHandler('Invalid agent memory query')),
+  async (c) => {
+    const claims = await requireWebAccessToken(c)
+    const agentId = c.req.param('agentId')?.trim()
 
-  if (!agentId) {
-    throw new AppError(BizCode.COMMON_INVALID_REQUEST, 'Agent id is required', 400)
-  }
+    if (!agentId) {
+      throw new AppError(BizCode.COMMON_INVALID_REQUEST, 'Agent id is required', 400)
+    }
 
-  const db = getDb(c.env.DB)
-  const existing = await findUserAgentCompanionDetail(db, {
-    userId: claims.sub,
-    agentId,
-  })
+    const db = getDb(c.env.DB)
+    const existing = await findUserAgentCompanionDetail(db, { userId: claims.sub, agentId })
 
-  if (!existing) {
-    throw new AppError(BizCode.COMMON_NOT_FOUND, 'Agent companion is not found', 404)
-  }
+    if (!existing) {
+      throw new AppError(BizCode.COMMON_NOT_FOUND, 'Agent companion is not found', 404)
+    }
 
-  const items = await listAgentMemories({
-    db,
-    userId: claims.sub,
-    agentId,
-  })
-  const res = MyAgentMemoriesResponseSchema.parse({ items })
+    const page = await listAgentMemoryPage({
+      db,
+      userId: claims.sub,
+      agentId,
+      query: c.req.valid('query'),
+    })
+    const res = MyAgentMemoriesResponseSchema.parse(page)
 
-  return c.json(buildSuccess(res, createApiMeta()))
-})
+    c.header('Cache-Control', 'private, no-store')
+    return c.json(buildSuccess(res, createApiMeta()))
+  },
+)
+
+myAgentRoute.post(
+  '/:agentId/memories',
+  zValidator('json', CreateAgentMemoryRequestSchema, buildValidationErrorHandler('Invalid agent memory payload')),
+  async (c) => {
+    const claims = await requireWebAccessToken(c)
+    const agentId = c.req.param('agentId')?.trim()
+    if (!agentId) {
+      throw new AppError(BizCode.COMMON_INVALID_REQUEST, 'Agent id is required', 400)
+    }
+
+    const db = getDb(c.env.DB)
+    const existing = await findUserAgentCompanionDetail(db, { userId: claims.sub, agentId })
+    if (!existing) {
+      throw new AppError(BizCode.COMMON_NOT_FOUND, 'Agent companion is not found', 404)
+    }
+
+    const memoryId = uuidv7()
+    await insertAgentMemory({
+      db,
+      id: memoryId,
+      userId: claims.sub,
+      agentId,
+      ...c.req.valid('json'),
+      sourceMessageId: null,
+      nowMs: Date.now(),
+    })
+    const memory = await findAgentMemory({ db, userId: claims.sub, agentId, memoryId })
+    if (!memory) {
+      throw new AppError(BizCode.COMMON_NOT_FOUND, 'Agent memory is not found', 404)
+    }
+
+    c.header('Cache-Control', 'private, no-store')
+    return c.json(buildSuccess(CreateAgentMemoryResponseSchema.parse(memory), createApiMeta()), 201)
+  },
+)
 
 myAgentRoute.patch(
   '/:agentId/memories/:memoryId',
@@ -1124,6 +1189,9 @@ myAgentRoute.patch(
     const defaultPrompt = buildDefaultAgentPrompt(payload)
     const imageKey = payload.imageKey?.trim() || null
     const nowMs = Date.now()
+    if (payload.visibility === 'public' && (existing.visibility !== 'public' || (payload.status === 'published' && existing.status !== 'published'))) {
+      await assertSubscriptionFeature(c.env, claims.sub, 'supportsDiscoverSquare')
+    }
     const publishedAtMs = payload.status === 'published'
       ? existing.publishedAtMs ?? nowMs
       : null

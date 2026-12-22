@@ -18,6 +18,9 @@ import type {
   AgentGroupChatListResponse,
   AgentGroupChatMessagesResponse,
   MyAgentMemoriesResponse,
+  MyAgentMemoriesQuery,
+  CreateAgentMemoryRequest,
+  CreateAgentMemoryResponse,
   MyAgentCompanionDetailResponse,
   MyAgentInboxResponse,
   SendAgentGroupChatMessageRequest,
@@ -29,6 +32,7 @@ import type {
   UpdateMyAgentCompanionResponse,
   UploadMyAgentCompanionImageResponse,
   UserProfileResponse,
+  UpdateUserProfileRequest,
   MyAgentSummaryResponse,
   LlmTestConnectionRequest,
   LlmTestConnectionResponse,
@@ -65,11 +69,11 @@ export function loginWithWebPassword(input: WebPasswordLoginRequest) {
 }
 
 export function getWebGithubAuthUrl() {
-  return http.get<WebGithubAuthUrlResponse>('/auth/web/github/authorize')
+  return http.get<WebGithubAuthUrlResponse>('/auth/web/github/authorize',{headers:{Authorization:''}})
 }
 
 export function loginWithWebGithubTicket(input: WebGithubTicketLoginRequest) {
-  return http.post<WebGithubTicketLoginResponse, WebGithubTicketLoginRequest>('/auth/web/github/ticket/login', input)
+  return http.post<WebGithubTicketLoginResponse, WebGithubTicketLoginRequest>('/auth/web/github/ticket/login', input,{headers:{Authorization:''}})
 }
 
 export function refreshWebSession(input: WebTokenRefreshRequest) {
@@ -95,22 +99,26 @@ export function uploadWebUserAvatar(file: File) {
   return http.post<AvatarUploadResponse, FormData>('/rpc/user/profile/avatar', formData)
 }
 
+export function updateWebUserProfile(input: UpdateUserProfileRequest) {
+  return http.patch<UserProfileResponse, UpdateUserProfileRequest>('/rpc/user/profile', input)
+}
+
 export function getMyAgentSummary() {
   return http.get<MyAgentSummaryResponse>('/rpc/agent/my/summary')
 }
 
-export function testLlmConnection(input: LlmTestConnectionRequest) {
-  return http.post<LlmTestConnectionResponse, LlmTestConnectionRequest>('/rpc/llm/test-connection', input)
+export function testLlmConnection(input: LlmTestConnectionRequest, signal?: AbortSignal) {
+  return http.post<LlmTestConnectionResponse, LlmTestConnectionRequest>('/rpc/llm/test-connection', input, { signal })
 }
 
-export function getCompanionSkillCatalog(target: CompanionSkillBindingTarget) {
+export function getCompanionSkillCatalog(target: CompanionSkillBindingTarget, signal?: AbortSignal) {
   const search = new URLSearchParams({ scopeType: target.scopeType })
 
   if (target.scopeId) {
     search.set('scopeId', target.scopeId)
   }
 
-  return http.get<CompanionSkillCatalogResponse>(`/rpc/skills/catalog?${search.toString()}`)
+  return http.get<CompanionSkillCatalogResponse>(`/rpc/skills/catalog?${search.toString()}`, { signal })
 }
 
 export function updateCompanionSkillBinding(input: UpdateCompanionSkillBindingRequest) {
@@ -120,17 +128,18 @@ export function updateCompanionSkillBinding(input: UpdateCompanionSkillBindingRe
   )
 }
 
-export function getCompanionSkillRuns(limit = 30) {
-  return http.get<CompanionSkillRunListResponse>(`/rpc/skills/runs?limit=${limit}`)
+export function getCompanionSkillRuns(limit = 30, signal?: AbortSignal) {
+  return http.get<CompanionSkillRunListResponse>(`/rpc/skills/runs?limit=${limit}`, { signal })
 }
 
 export function getCompanionSkillEvaluationSummary() {
   return http.get<CompanionSkillEvaluationSummary>('/rpc/skills/evaluations/summary')
 }
 
-export function getCompanionSkillSessions(activeOnly = true, limit = 20) {
+export function getCompanionSkillSessions(activeOnly = true, limit = 20, signal?: AbortSignal) {
   return http.get<CompanionSkillSessionListResponse>(
     `/rpc/skills/sessions?activeOnly=${activeOnly ? 'true' : 'false'}&limit=${limit}`,
+    { signal },
   )
 }
 
@@ -140,8 +149,8 @@ export function cancelCompanionSkillSession(sessionId: string) {
   )
 }
 
-export function getCompanionSkillPermissionGrants() {
-  return http.get<CompanionSkillPermissionGrantListResponse>('/rpc/skills/permissions')
+export function getCompanionSkillPermissionGrants(signal?: AbortSignal) {
+  return http.get<CompanionSkillPermissionGrantListResponse>('/rpc/skills/permissions', { signal })
 }
 
 export function updateCompanionSkillPermissionGrant(input: UpdateCompanionSkillPermissionGrantRequest) {
@@ -151,8 +160,8 @@ export function updateCompanionSkillPermissionGrant(input: UpdateCompanionSkillP
   )
 }
 
-export function getCompanionSkillBackgroundJobs(limit = 20) {
-  return http.get<CompanionSkillBackgroundJobListResponse>(`/rpc/skills/background-jobs?limit=${limit}`)
+export function getCompanionSkillBackgroundJobs(limit = 20, signal?: AbortSignal) {
+  return http.get<CompanionSkillBackgroundJobListResponse>(`/rpc/skills/background-jobs?limit=${limit}`, { signal })
 }
 
 export function createCompanionSkillBackgroundJob(input: CreateCompanionSkillBackgroundJobRequest) {
@@ -219,7 +228,7 @@ export function removeAgentGroupChatMember(groupChatId: string, memberId: string
 }
 
 export function sendAgentGroupChatMessage(input: SendAgentGroupChatMessageRequest) {
-  return http.post<SendAgentGroupChatMessageResponse, SendAgentGroupChatMessageRequest>('/rpc/chat/group/send', input)
+  return http.post<SendAgentGroupChatMessageResponse, SendAgentGroupChatMessageRequest>('/rpc/chat/group/send', input, { headers: { 'Idempotency-Key': crypto.randomUUID() } })
 }
 
 export function createMyAgentCompanion(input: CreateMyAgentCompanionRequest) {
@@ -237,8 +246,19 @@ export function getMyAgentCompanionDetail(agentId: string) {
   return http.get<MyAgentCompanionDetailResponse>(`/rpc/agent/my/${agentId}`)
 }
 
-export function getMyAgentMemories(agentId: string) {
-  return http.get<MyAgentMemoriesResponse>(`/rpc/agent/my/${agentId}/memories`)
+export function getMyAgentMemories(agentId: string, query: Partial<MyAgentMemoriesQuery> = {}, signal?: AbortSignal) {
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) search.set(key, String(value))
+  }
+  const suffix = search.size ? `?${search.toString()}` : ''
+  return http.get<MyAgentMemoriesResponse>(`/rpc/agent/my/${encodeURIComponent(agentId)}/memories${suffix}`, { signal })
+}
+
+export function createMyAgentMemory(agentId: string, input: CreateAgentMemoryRequest) {
+  return http.post<CreateAgentMemoryResponse, CreateAgentMemoryRequest>(
+    `/rpc/agent/my/${encodeURIComponent(agentId)}/memories`, input,
+  )
 }
 
 export function getAgentCarePlan(agentId: string) {
@@ -261,11 +281,11 @@ export function generateAgentCareEvent(agentId: string, input: GenerateAgentCare
 }
 
 export function updateMyAgentMemory(agentId: string, memoryId: string, input: UpdateAgentMemoryRequest) {
-  return http.patch<UpdateAgentMemoryResponse, UpdateAgentMemoryRequest>(`/rpc/agent/my/${agentId}/memories/${memoryId}`, input)
+  return http.patch<UpdateAgentMemoryResponse, UpdateAgentMemoryRequest>(`/rpc/agent/my/${encodeURIComponent(agentId)}/memories/${encodeURIComponent(memoryId)}`, input)
 }
 
 export function deleteMyAgentMemory(agentId: string, memoryId: string) {
-  return http.delete<{ success: true }>(`/rpc/agent/my/${agentId}/memories/${memoryId}`)
+  return http.delete<{ success: true }>(`/rpc/agent/my/${encodeURIComponent(agentId)}/memories/${encodeURIComponent(memoryId)}`)
 }
 
 export function updateMyAgentCompanion(agentId: string, input: UpdateMyAgentCompanionRequest) {

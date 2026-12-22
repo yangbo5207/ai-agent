@@ -188,9 +188,38 @@ export const AgentMemorySchema = z.object({
   updatedAtMs: z.number().int().nonnegative(),
 })
 
+export const MyAgentMemoriesQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(24),
+  q: z.string().trim().max(120).optional(),
+  type: z.string().trim().max(80).optional(),
+  status: z.enum(['all', 'active', 'disabled']).default('all'),
+  sort: z.enum(['recent', 'important', 'oldest']).default('recent'),
+})
+
 export const MyAgentMemoriesResponseSchema = z.object({
   items: z.array(AgentMemorySchema),
+  page: z.number().int().min(1),
+  pageSize: z.number().int().min(1).max(100),
+  total: z.number().int().nonnegative(),
+  counts: z.object({
+    all: z.number().int().nonnegative(),
+    active: z.number().int().nonnegative(),
+    disabled: z.number().int().nonnegative(),
+  }),
+  types: z.array(z.object({
+    type: z.string().min(1).max(80),
+    count: z.number().int().nonnegative(),
+  })),
 })
+
+export const CreateAgentMemoryRequestSchema = z.object({
+  type: z.string().trim().min(1).max(80),
+  content: z.string().trim().min(1).max(2000),
+  importance: z.number().int().min(1).max(5).default(3),
+}).strict()
+
+export const CreateAgentMemoryResponseSchema = AgentMemorySchema
 
 export const UpdateAgentMemoryRequestSchema = z.object({
   type: z.string().trim().min(1).max(80).optional(),
@@ -216,7 +245,10 @@ export type AgentCareEventsResponse = z.infer<typeof AgentCareEventsResponseSche
 export type GenerateAgentCareEventRequest = z.infer<typeof GenerateAgentCareEventRequestSchema>
 export type GenerateAgentCareEventResponse = z.infer<typeof GenerateAgentCareEventResponseSchema>
 export type AgentMemory = z.infer<typeof AgentMemorySchema>
+export type MyAgentMemoriesQuery = z.infer<typeof MyAgentMemoriesQuerySchema>
 export type MyAgentMemoriesResponse = z.infer<typeof MyAgentMemoriesResponseSchema>
+export type CreateAgentMemoryRequest = z.input<typeof CreateAgentMemoryRequestSchema>
+export type CreateAgentMemoryResponse = z.infer<typeof CreateAgentMemoryResponseSchema>
 export type UpdateAgentMemoryRequest = z.infer<typeof UpdateAgentMemoryRequestSchema>
 export type UpdateAgentMemoryResponse = z.infer<typeof UpdateAgentMemoryResponseSchema>
 export type CreateMyAgentCompanionRequest = z.infer<typeof CreateMyAgentCompanionRequestSchema>

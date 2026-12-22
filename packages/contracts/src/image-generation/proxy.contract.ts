@@ -9,6 +9,7 @@ export const ImageGenerationProxyConfigSchema = z.object({
   apiKey: z.string().trim().min(1).max(400),
   actorAuthorization: z.string().trim().min(1).max(200).optional(),
   model: z.string().trim().min(1).max(120),
+  imageModel: z.string().trim().min(1).max(120).optional(),
   providerApi: ImageGenerationProviderApiSchema,
   reasoningEffort: ImageGenerationReasoningEffortSchema.optional(),
   size: z.string().trim().min(1).max(40),

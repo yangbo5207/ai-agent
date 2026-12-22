@@ -22,9 +22,8 @@ import {
   type CompanionSkillBindingTarget,
   type CompanionSkillScope,
 } from '@repo/contracts'
-import { authUnauthorizedError } from '@/auth/errors'
 import { buildValidationErrorHandler } from '@/auth/http'
-import { verifyAccessToken } from '@/auth/jwt'
+import { requireWebAccessToken } from '@/auth/web-access'
 import {
   findAgentGroupChat,
   findUserAgentCompanionOwner,
@@ -32,7 +31,6 @@ import {
 } from '@/auth/repository'
 import type { ApiBindings } from '@/bindings'
 import { getDb, type ApiDb } from '@/db/client'
-import { getApiEnv } from '@/env'
 import { createApiMeta } from '@/lib/api-meta'
 import { AppError } from '@/lib/app-error'
 import {
@@ -63,34 +61,11 @@ import {
   listSkillRunsForUser,
   listSkillSessionsForUser,
   upsertSkillBinding,
-  type SkillSessionRecord,
+  type SkillSessionWithAgentRecord,
 } from '@/skills/repository'
 
 const skillManagementRoute = new Hono<{ Bindings: ApiBindings }>()
 
-async function requireWebAccessToken(c: Context<{ Bindings: ApiBindings }>) {
-  const authorization = c.req.header('authorization')
-
-  if (!authorization?.startsWith('Bearer ')) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const token = authorization.slice('Bearer '.length).trim()
-
-  if (!token) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  try {
-    return await verifyAccessToken({
-      token,
-      secret: getApiEnv(c.env).JWT_ACCESS_SECRET,
-      expectedApp: 'web',
-    })
-  } catch {
-    throw authUnauthorizedError('Access token is invalid')
-  }
-}
 
 type ManagementTarget = {
   publicTarget: CompanionSkillBindingTarget
@@ -611,7 +586,7 @@ skillManagementRoute.get('/evaluations/summary', async (c) => {
   return c.json(buildSuccess(res, createApiMeta()))
 })
 
-function toSessionResponse(session: SkillSessionRecord) {
+function toSessionResponse(session: SkillSessionWithAgentRecord) {
   return {
     id: session.id,
     skillId: session.skillId,
@@ -621,6 +596,7 @@ function toSessionResponse(session: SkillSessionRecord) {
     bindingSource: session.bindingSource,
     scopeType: session.scopeType,
     scopeId: session.scopeId,
+    agentId: session.agentId,
     status: session.status,
     currentStep: session.currentStep,
     pendingQuestion: session.pendingQuestion,
@@ -713,7 +689,7 @@ skillManagementRoute.post('/sessions/:sessionId/cancel', async (c) => {
       score: 100,
       reason: '用户从 Skills 管理页面取消 Workflow Session',
       status: 'cancelled',
-      agentId: cancelled.scopeType === 'agent' ? cancelled.scopeId : null,
+      agentId: cancelled.agentId,
       groupChatId: cancelled.scopeType === 'group' ? cancelled.scopeId : null,
       conversationId: cancelled.scopeType === 'conversation' ? cancelled.scopeId : null,
       latencyMs: 0,

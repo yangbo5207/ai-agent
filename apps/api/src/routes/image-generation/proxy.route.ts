@@ -1,4 +1,4 @@
-import { Hono, type Context } from 'hono'
+import { Hono } from 'hono'
 import { zValidator } from '@hono/zod-validator'
 import {
   BizCode,
@@ -8,11 +8,20 @@ import {
   buildSuccess,
   type ImageGenerationProxyRequest,
 } from '@repo/contracts'
-import { authUnauthorizedError } from '@/auth/errors'
 import { buildValidationErrorHandler } from '@/auth/http'
-import { verifyAccessToken } from '@/auth/jwt'
+import { requireWebAccessToken } from '@/auth/web-access'
 import type { ApiBindings } from '@/bindings'
-import { getApiEnv } from '@/env'
+import { beginBillingOperation } from '@/billing/service'
+import {
+  createMeteredFetch,
+  finishMeteredOperation,
+  hashBillingRequest,
+  markLatestMeteredCallDelivered,
+  requireNewBillingOperation,
+  resolveBillingProvider,
+  type BillingFetchContext,
+} from '@/billing/metered-fetch'
+import { loadBillingJson, storeBillingJson } from '@/billing/result-storage'
 import { createApiMeta } from '@/lib/api-meta'
 import { AppError } from '@/lib/app-error'
 import { assertGeneratedImageFile, buildGeneratedImageKey } from '@/lib/avatar-storage'
@@ -30,32 +39,6 @@ function isDirectGptImageModel(model: string) {
 
 function usesResponsesApi(config: ImageGenerationProxyRequest['config']) {
   return config.providerApi === 'responses' && !isDirectGptImageModel(config.model)
-}
-
-async function requireWebAccessToken(c: Context<{ Bindings: ApiBindings }>) {
-  const authorization = c.req.header('authorization')
-
-  if (!authorization?.startsWith('Bearer ')) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const token = authorization.slice('Bearer '.length).trim()
-
-  if (!token) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const env = getApiEnv(c.env)
-
-  try {
-    return await verifyAccessToken({
-      token,
-      secret: env.JWT_ACCESS_SECRET,
-      expectedApp: 'web',
-    })
-  } catch {
-    throw authUnauthorizedError('Access token is invalid')
-  }
 }
 
 function buildImageGenerationEndpoint(config: ImageGenerationProxyRequest['config']) {
@@ -78,6 +61,7 @@ function buildImageGenerationEndpoint(config: ImageGenerationProxyRequest['confi
 
 function buildUpstreamRequestBody(payload: ImageGenerationProxyRequest) {
   const { config, prompt } = payload
+  const imageModel = config.imageModel ?? config.model
 
   if (usesResponsesApi(config)) {
     return {
@@ -88,6 +72,7 @@ function buildUpstreamRequestBody(payload: ImageGenerationProxyRequest) {
       tools: [
         {
           type: 'image_generation',
+          ...(config.imageModel ? { model: config.imageModel } : {}),
           size: config.size,
           quality: config.quality,
           background: config.background,
@@ -98,11 +83,11 @@ function buildUpstreamRequestBody(payload: ImageGenerationProxyRequest) {
     }
   }
 
-  const isGptImage = isDirectGptImageModel(config.model)
+  const isGptImage = isDirectGptImageModel(imageModel)
   const supportsOutputCompression = isGptImage && ['jpeg', 'webp'].includes(config.outputFormat)
 
   return {
-    model: config.model,
+    model: imageModel,
     prompt,
     n: 1,
     size: config.size === 'auto' ? '1024x1024' : config.size,
@@ -238,7 +223,16 @@ function extractUpstreamErrorMessage(responseBody: unknown) {
     message?: string
   }
 
-  return body.error?.message ?? body.message ?? null
+  const message = body.error?.message ?? body.message
+  return typeof message === 'string' ? message : null
+}
+
+function redactImageError(message: string, config: ImageGenerationProxyRequest['config']) {
+  let safe = message
+  for (const secret of [config.apiKey, config.actorAuthorization]) {
+    if (secret) safe = safe.replaceAll(secret, '[redacted]')
+  }
+  return safe.replace(/Bearer\s+[^\s"'<>]+/gi, 'Bearer [redacted]').slice(0, 500)
 }
 
 function extractUpstreamOutputMessage(responseBody: unknown) {
@@ -290,53 +284,75 @@ imageGenerationProxyRoute.post(
   '/generate',
   zValidator('json', ImageGenerationProxyRequestSchema, buildValidationErrorHandler('Invalid image generation payload')),
   async (c) => {
-    await requireWebAccessToken(c)
+    const claims = await requireWebAccessToken(c)
 
     const payload = c.req.valid('json')
-    const response = await fetch(buildImageGenerationEndpoint(payload.config), {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${payload.config.apiKey}`,
-        ...(payload.config.actorAuthorization
-          ? { 'x-openai-actor-authorization': payload.config.actorAuthorization }
-          : {}),
-      },
-      body: JSON.stringify(buildUpstreamRequestBody(payload)),
-    }).catch((error) => {
-      throw new AppError(
-        BizCode.SYSTEM_UPSTREAM_TIMEOUT,
-        error instanceof Error ? error.message : 'Image generation upstream request failed',
-        504,
-      )
+    const requestBody = buildUpstreamRequestBody(payload)
+    const provider = resolveBillingProvider(payload.config.baseURL)
+    const operation = await beginBillingOperation(c.env, {
+      userId: claims.sub, sessionId: claims.sid, scene: 'image_generation', provider, model: requestBody.model, credentialSource: 'byok',
+      idempotencyKey: c.req.header('Idempotency-Key') ?? crypto.randomUUID(),
+      requestHash: await hashBillingRequest(payload),
     })
-    const responseBody = await response.json().catch(() => null)
-
-    if (!response.ok) {
-      throw new AppError(
-        BizCode.SYSTEM_UPSTREAM_TIMEOUT,
-        extractUpstreamErrorMessage(responseBody) ?? `Image generation upstream failed, HTTP ${response.status}`,
-        504,
-      )
+    c.header('Cache-Control', 'no-store')
+    c.header('X-Billing-Operation-Id', operation.id)
+    if (operation.replay && operation.resultReference) {
+      const saved = JSON.parse(operation.resultReference) as { kind?: string; key?: string }
+      if (saved.kind === 'byok-image' && saved.key) {
+        const res = ImageGenerationProxyResponseSchema.parse(await loadBillingJson(c.env, claims.sub, operation.id, saved.key))
+        return c.json(buildSuccess(res, createApiMeta()))
+      }
     }
+    requireNewBillingOperation(operation)
+    const billing: BillingFetchContext = { env: c.env, operation, provider, model: requestBody.model,
+      credentialSource: 'byok', maxCalls: 1, maxInputBytes: 32000 }
+    const meteredFetch = createMeteredFetch({ context: billing, phase: 'image_generation', billable: false,
+      maxOutputTokens: usesResponsesApi(payload.config) ? 4096 : 0 })
+    try {
+      const response = await meteredFetch(buildImageGenerationEndpoint(payload.config), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${payload.config.apiKey}`,
+          ...(payload.config.actorAuthorization
+            ? { 'x-openai-actor-authorization': payload.config.actorAuthorization }
+            : {}),
+        },
+        body: JSON.stringify(requestBody),
+        signal: c.req.raw.signal,
+      }).catch((error) => {
+        if (error instanceof AppError) throw error
+        throw new AppError(BizCode.SYSTEM_UPSTREAM_TIMEOUT, 'Image generation upstream request failed', 504)
+      })
+      const responseBody = await response.json().catch(() => null)
 
-    const generatedImage = findGeneratedImage(responseBody, getMimeTypeFromOutputFormat(payload.config.outputFormat))
+      if (!response.ok) {
+        throw new AppError(BizCode.SYSTEM_UPSTREAM_TIMEOUT,
+          redactImageError(extractUpstreamErrorMessage(responseBody)
+            ?? `Image generation upstream failed, HTTP ${response.status}`, payload.config), 504)
+      }
 
-    if (!generatedImage) {
-      const outputMessage = extractUpstreamOutputMessage(responseBody)
+      const generatedImage = findGeneratedImage(responseBody, getMimeTypeFromOutputFormat(payload.config.outputFormat))
 
-      throw new AppError(
-        BizCode.SYSTEM_INTERNAL_ERROR,
-        outputMessage
-          ? `Image generation did not return an image: ${outputMessage}`
-          : 'Image generation response does not include an image',
-        500,
-      )
+      if (!generatedImage) {
+        const outputMessage = extractUpstreamOutputMessage(responseBody)
+
+        throw new AppError(BizCode.SYSTEM_INTERNAL_ERROR,
+          outputMessage
+            ? `Image generation did not return an image: ${redactImageError(outputMessage, payload.config)}`
+            : 'Image generation response does not include an image', 500)
+      }
+
+      const res = ImageGenerationProxyResponseSchema.parse(generatedImage)
+      await markLatestMeteredCallDelivered(billing, 'image_generation')
+      const key = await storeBillingJson(c.env, claims.sub, operation.id, res)
+      await finishMeteredOperation(billing, { success: true, delivered: true,
+        resultReference: JSON.stringify({ kind: 'byok-image', key }) })
+      return c.json(buildSuccess(res, createApiMeta()))
+    } catch (error) {
+      await finishMeteredOperation(billing, { success: false, delivered: false })
+      throw error
     }
-
-    const res = ImageGenerationProxyResponseSchema.parse(generatedImage)
-
-    return c.json(buildSuccess(res, createApiMeta()))
   },
 )
 

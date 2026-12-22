@@ -3,7 +3,8 @@
 import * as React from "react"
 import Link from "next/link"
 
-import { AppSidebar } from "./app-sidebar"
+import { cn } from "@/lib/utils"
+import companionStyles from "./inbox/inbox-theme.module.css"
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -15,7 +16,6 @@ import {
 import { Separator } from "@repo/ui/separator"
 import {
   SidebarInset,
-  SidebarProvider,
   SidebarTrigger,
 } from "@repo/ui/sidebar"
 
@@ -24,9 +24,12 @@ type DashboardShellProps = {
   headerRight?: React.ReactNode
   title: string
   hideHeader?: boolean
+  appearance?: "default" | "companion"
+  preserveContentTheme?: boolean
 }
 
-export function DashboardShell({ children, headerRight, title, hideHeader = false }: DashboardShellProps) {
+export function DashboardShell({ children, headerRight, title, hideHeader = false, appearance = "default", preserveContentTheme = false }: DashboardShellProps) {
+  const isCompanion = appearance === "companion"
   React.useEffect(() => {
     document.title = `${title} · 电子伴侣`
   }, [title])
@@ -36,24 +39,16 @@ export function DashboardShell({ children, headerRight, title, hideHeader = fals
     : "flex h-12 shrink-0 items-center gap-2 border-b border-[#e3e6e4] bg-[#fffefa] px-4"
 
   return (
-    <SidebarProvider
-      className="!bg-[#eef0f1]"
-      style={
-        {
-          "--sidebar-width": "14rem",
-          height: "100svh",
-          minHeight: 0,
-          overflow: "hidden",
-        } as React.CSSProperties
-      }
-    >
-      <AppSidebar variant="inset" />
       <SidebarInset
-        className="h-full min-h-0 overflow-hidden bg-white md:h-[calc(100svh-1rem)] md:m-2 md:mb-2 md:ml-0 md:rounded-xl md:border md:border-[#dfe3e1] md:!shadow-none"
+        className={cn("h-full min-h-0 min-w-0 w-auto overflow-hidden", isCompanion
+          ? "!m-0 !rounded-none bg-[var(--companion-bg)] !shadow-none"
+          : "bg-white md:h-[calc(100svh-1rem)] md:m-2 md:mb-2 md:ml-0 md:rounded-xl md:border md:border-[#dfe3e1] md:!shadow-none",
+          isCompanion && !preserveContentTheme && [companionStyles.theme, "dark"])}
       >
         {hideHeader ? (
-          <header className="flex h-12 shrink-0 items-center bg-[#eef0f1] px-3 lg:hidden">
-            <SidebarTrigger className="-ml-1 text-[#53615e]" />
+          <header className={cn("flex h-12 shrink-0 items-center px-3 lg:hidden", isCompanion ? [companionStyles.theme, "dark border-b border-[var(--companion-border)] bg-[var(--companion-panel)]"] : "bg-[#eef0f1]")}>
+            <SidebarTrigger aria-label="打开导航" className={cn("-ml-1", isCompanion ? "text-[var(--companion-muted)]" : "text-[#53615e]")} />
+            {isCompanion ? <span className="ml-2 text-xs font-medium tracking-wide text-[var(--companion-fg)]">Companion <span className="ml-1 text-[var(--companion-muted)]">· 陪伴空间</span></span> : null}
           </header>
         ) : (
           <header className={headerClassName}>
@@ -78,8 +73,7 @@ export function DashboardShell({ children, headerRight, title, hideHeader = fals
             {headerRight ? <div className="ml-auto flex min-w-0 items-center justify-end gap-2">{headerRight}</div> : null}
           </header>
         )}
-        <main className={hideHeader ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "flex min-h-0 flex-1 flex-col overflow-y-auto bg-[#fffefa]"}>{children}</main>
+        <div className={hideHeader ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "flex min-h-0 flex-1 flex-col overflow-y-auto bg-[#fffefa]"}>{children}</div>
       </SidebarInset>
-    </SidebarProvider>
   )
 }

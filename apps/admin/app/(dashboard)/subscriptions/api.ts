@@ -1,9 +1,12 @@
 import type {
   AssignSubscriptionUserRequest,
   AssignSubscriptionUserResponse,
-  SubscriptionPlanListResponse,
+  LookupSubscriptionUserResponse,
+  RenewSubscriptionUserRequest,
+  RenewSubscriptionUserResponse,
+  RevokeSubscriptionUserRequest,
+  RevokeSubscriptionUserResponse,
   SubscriptionUserListResponse,
-  UserListResponse,
 } from '@repo/contracts'
 import { http } from '@/lib/http'
 
@@ -12,18 +15,22 @@ type GetPageInput = {
   pageSize: number
 }
 
-export function getSubscriptionUsersForPage({ page, pageSize }: GetPageInput) {
-  return http.get<SubscriptionUserListResponse>(`/rpc/subscription/user/list?page=${page}&pageSize=${pageSize}`)
+export function getSubscriptionUsersForPage({ page, pageSize }: GetPageInput, signal?: AbortSignal) {
+  return http.get<SubscriptionUserListResponse>('/rpc/subscription/user/list', { params: { page, pageSize }, signal })
 }
 
-export function getSubscriptionAssignableUsers() {
-  return http.get<UserListResponse>('/rpc/user/list?page=1&pageSize=50')
-}
-
-export function getSubscriptionAssignablePlans() {
-  return http.get<SubscriptionPlanListResponse>('/rpc/subscription/plan/list')
+export function lookupSubscriptionUser(input: { userId: string } | { email: string }, signal?: AbortSignal) {
+  return http.get<LookupSubscriptionUserResponse>('/rpc/subscription/user/lookup', { params: input, signal })
 }
 
 export function assignSubscriptionUser(input: AssignSubscriptionUserRequest) {
   return http.post<AssignSubscriptionUserResponse, AssignSubscriptionUserRequest>('/rpc/subscription/user/assign', input)
+}
+
+export function renewSubscriptionUser(input: RenewSubscriptionUserRequest) {
+  return http.post<RenewSubscriptionUserResponse, RenewSubscriptionUserRequest>('/rpc/subscription/user/renew', input)
+}
+
+export function revokeSubscriptionUser(input: RevokeSubscriptionUserRequest) {
+  return http.post<RevokeSubscriptionUserResponse, RevokeSubscriptionUserRequest>('/rpc/subscription/user/revoke', input)
 }

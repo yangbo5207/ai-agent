@@ -13,15 +13,15 @@
 
 ## 环境要求
 
-- Node.js `>= 18`
-- pnpm `10.33.1`
+- Node.js `>= 22`
+- pnpm `10.33.4`
 
 建议使用 Corepack 启用 pnpm：
 
 ```bash
 node -v
 corepack enable
-corepack prepare pnpm@10.33.1 --activate
+corepack prepare pnpm@10.33.4 --activate
 pnpm -v
 ```
 
@@ -30,13 +30,13 @@ pnpm -v
 ```bash
 npm install -g corepack@latest
 corepack enable
-corepack prepare pnpm@10.33.1 --activate
+corepack prepare pnpm@10.33.4 --activate
 ```
 
 也可以临时直接安装 pnpm：
 
 ```bash
-npm install -g pnpm@10.33.1
+npm install -g pnpm@10.33.4
 ```
 
 ## 安装依赖
@@ -109,6 +109,8 @@ pnpm dev
 ```
 
 ## 本地默认账号
+
+以下账号只由本地 seed 创建。生产环境的初始管理员与部署方式见 [Cloudflare 部署说明](docs/cloudflare-deployment.md)。
 
 Admin 管理端：
 

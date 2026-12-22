@@ -1,227 +1,65 @@
 "use client"
 
-import { useState } from 'react'
-import type { CreateSubscriptionPlanRequest, SubscriptionPlanListItem, UpdateSubscriptionPlanRequest } from '@repo/contracts'
+import { useRef, useState } from 'react'
+import { Plus, RefreshCw, Search, UserPlus } from 'lucide-react'
+import type { SubscriptionPlanListItem } from '@repo/contracts'
 import { Button } from '@repo/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@repo/ui/card'
 import { Input } from '@repo/ui/input'
-import { Label } from '@repo/ui/label'
-import { Spinner } from '@repo/ui/spinner'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@repo/ui/select'
-import { SubscriptionPlansList } from './subscription-plans-list'
+import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@repo/ui/sheet'
+import { useAdminSubscriptionPlansPage } from '../hooks/use-admin-subscription-plans-page'
+import { SubscriptionPlansList, type PlanAction } from './subscription-plans-list'
+import { SubscriptionPlanEditor } from './subscription-plan-editor'
+import { AssignSubscriptionSheet } from './assign-subscription-sheet'
+import { SubscriptionNavigation, subscriptionError } from './subscription-shared'
+import { PlanRequests } from '../../growth/_components/plan-requests'
 
-type SubscriptionPlansPageProps = {
-  plans: SubscriptionPlanListItem[]
-  isLoading: boolean
-  isCreatingPlan: boolean
-  updatingPlanId: string | null
-  disablingPlanId: string | null
-  deletingPlanId: string | null
-  errorMessage: string
-  onCreatePlan: (input: CreateSubscriptionPlanRequest) => Promise<unknown>
-  onUpdatePlan: (input: UpdateSubscriptionPlanRequest) => Promise<unknown>
-  onDisablePlan: (planId: string) => Promise<unknown>
-  onDeletePlan: (planId: string) => Promise<unknown>
-  onRetry: () => void
-}
-
-export function SubscriptionPlansPage({ plans, isLoading, isCreatingPlan, updatingPlanId, disablingPlanId, deletingPlanId, errorMessage, onCreatePlan, onUpdatePlan, onDisablePlan, onDeletePlan, onRetry }: SubscriptionPlansPageProps) {
-  const [editingPlanId, setEditingPlanId] = useState<string | null>(null)
-  const [feedback, setFeedback] = useState<string | null>(null)
-  const [form, setForm] = useState<CreateSubscriptionPlanRequest>({
-    code: '',
-    name: '',
-    description: '',
-    price: '',
-    billingPeriod: 'month',
-    maxAgents: 0,
-    supportsGroupChat: false,
-    supportsMultiAgentLinkage: false,
-    supportsDiscoverSquare: false,
-    supportsAgentTimeEvolution: false,
-  })
-
-  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    setFeedback(null)
-
+const actionLabels: Record<PlanAction, string> = { disable: '停用', enable: '启用', delete: '删除' }
+export function SubscriptionPlansPage() {
+  const state = useAdminSubscriptionPlansPage()
+  const [view, setView] = useState<'plans' | 'requests'>('plans')
+  const [search, setSearch] = useState('')
+  const [status, setStatus] = useState('all')
+  const [editor, setEditor] = useState<{ plan: SubscriptionPlanListItem | null } | null>(null)
+  const [assignment, setAssignment] = useState<{ planId: string } | null>(null)
+  const [action, setAction] = useState<{ plan: SubscriptionPlanListItem; kind: PlanAction } | null>(null)
+  const [actionError, setActionError] = useState('')
+  const [actionBusy, setActionBusy] = useState(false)
+  const [feedback, setFeedback] = useState('')
+  const running = useRef(false)
+  const busy = actionBusy || state.isCreatingPlan || Boolean(state.updatingPlanId || state.disablingPlanId || state.enablingPlanId || state.deletingPlanId)
+  const needle = search.trim().toLocaleLowerCase()
+  const plans = state.plans.filter((plan) => (status === 'all' || plan.status === status) && (!needle || `${plan.name} ${plan.code}`.toLocaleLowerCase().includes(needle)))
+  const activeCount = state.plans.filter((plan) => plan.status === 'active').length
+  function openAction(plan: SubscriptionPlanListItem, kind: PlanAction) { setAction({ plan, kind }); setActionError(''); setFeedback('') }
+  async function confirmAction() {
+    if (!action || running.current) return
+    running.current = true; setActionBusy(true); setActionError('')
     try {
-      if (editingPlanId) {
-        await onUpdatePlan({
-          planId: editingPlanId,
-          name: form.name,
-          description: form.description,
-          price: form.price,
-          billingPeriod: form.billingPeriod,
-          maxAgents: form.maxAgents,
-          supportsGroupChat: form.supportsGroupChat,
-          supportsMultiAgentLinkage: form.supportsMultiAgentLinkage,
-          supportsDiscoverSquare: form.supportsDiscoverSquare,
-          supportsAgentTimeEvolution: form.supportsAgentTimeEvolution,
-        })
-        setFeedback('Plan updated.')
-      } else {
-        await onCreatePlan(form)
-        setFeedback('Plan created.')
-      }
-
-      setEditingPlanId(null)
-      setForm({
-        code: '',
-        name: '',
-        description: '',
-        price: '',
-        billingPeriod: 'month',
-        maxAgents: 0,
-        supportsGroupChat: false,
-        supportsMultiAgentLinkage: false,
-        supportsDiscoverSquare: false,
-        supportsAgentTimeEvolution: false,
-      })
-    } catch (error) {
-      setFeedback(error instanceof Error ? error.message : 'Unable to save plan.')
-    }
+      const mutate = action.kind === 'delete' ? state.deletePlan : action.kind === 'enable' ? state.enablePlan : state.disablePlan
+      await mutate({ planId: action.plan.id })
+      setFeedback(`「${action.plan.name}」已${actionLabels[action.kind]}。`); setAction(null)
+    } catch (cause) { setActionError(subscriptionError(cause)) }
+    finally { running.current = false; setActionBusy(false) }
   }
-
-  function startEdit(plan: SubscriptionPlanListItem) {
-    setEditingPlanId(plan.id)
-    setForm({
-      code: plan.code,
-      name: plan.name,
-      description: plan.description ?? '',
-      price: plan.price,
-      billingPeriod: plan.billingPeriod,
-      maxAgents: plan.maxAgents,
-      supportsGroupChat: plan.supportsGroupChat,
-      supportsMultiAgentLinkage: plan.supportsMultiAgentLinkage,
-      supportsDiscoverSquare: plan.supportsDiscoverSquare,
-      supportsAgentTimeEvolution: plan.supportsAgentTimeEvolution,
-    })
-  }
-
-  return (
-    <div className="flex flex-col gap-6 px-4 py-4 md:px-6 md:py-6">
-      <Card>
-        <CardHeader>
-          <CardTitle>套餐管理</CardTitle>
-          <CardDescription>管理套餐基础信息与固定能力开关。</CardDescription>
-        </CardHeader>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>{editingPlanId ? '编辑套餐' : '创建套餐'}</CardTitle>
-          <CardDescription>填写套餐的唯一编码、展示信息、价格周期，以及用户购买后可使用的能力。</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form className="grid gap-3 md:grid-cols-2" onSubmit={handleSubmit}>
-            <div className="grid gap-2">
-              <Label>套餐编码：唯一标识，创建后不可修改</Label>
-              <Input value={form.code} onChange={(event) => setForm((current) => ({ ...current, code: event.target.value }))} disabled={isCreatingPlan || !!editingPlanId} />
-            </div>
-            <div className="grid gap-2">
-              <Label>套餐名称：展示给用户看的名称</Label>
-              <Input value={form.name} onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))} disabled={isCreatingPlan} />
-            </div>
-            <div className="grid gap-2">
-              <Label>套餐价格：请输入金额，如 99.00</Label>
-              <Input value={form.price} onChange={(event) => setForm((current) => ({ ...current, price: event.target.value }))} disabled={isCreatingPlan} />
-            </div>
-            <div className="grid gap-2">
-              <Label>计费周期：选择套餐收费方式</Label>
-              <Select value={form.billingPeriod} onValueChange={(value) => setForm((current) => ({ ...current, billingPeriod: value as CreateSubscriptionPlanRequest['billingPeriod'] }))} disabled={isCreatingPlan}>
-                <SelectTrigger className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="month">按月付费</SelectItem>
-                  <SelectItem value="year">按年付费</SelectItem>
-                  <SelectItem value="one_time">一次性付费</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="grid gap-2">
-              <Label>支持创建多少个 Agent：填写用户最多可创建的 Agent 数量</Label>
-              <Input
-                type="number"
-                min={0}
-                value={String(form.maxAgents)}
-                onChange={(event) => setForm((current) => ({ ...current, maxAgents: Number(event.target.value || 0) }))}
-                disabled={isCreatingPlan}
-              />
-            </div>
-            <div className="grid gap-2 md:col-span-2">
-              <Label>套餐说明：补充介绍套餐适合的场景或权益</Label>
-              <Input value={form.description} onChange={(event) => setForm((current) => ({ ...current, description: event.target.value }))} disabled={isCreatingPlan} />
-            </div>
-            <label className="flex items-center gap-2 text-sm text-foreground">
-              <input type="checkbox" checked={form.supportsGroupChat} onChange={(event) => setForm((current) => ({ ...current, supportsGroupChat: event.target.checked }))} disabled={isCreatingPlan} />
-              开启后，用户可以使用群聊功能
-            </label>
-            <label className="flex items-center gap-2 text-sm text-foreground">
-              <input type="checkbox" checked={form.supportsMultiAgentLinkage} onChange={(event) => setForm((current) => ({ ...current, supportsMultiAgentLinkage: event.target.checked }))} disabled={isCreatingPlan} />
-              开启后，用户可以让多个 Agent 联动协作
-            </label>
-            <label className="flex items-center gap-2 text-sm text-foreground">
-              <input type="checkbox" checked={form.supportsDiscoverSquare} onChange={(event) => setForm((current) => ({ ...current, supportsDiscoverSquare: event.target.checked }))} disabled={isCreatingPlan} />
-              开启后，用户可以访问发现广场
-            </label>
-            <label className="flex items-center gap-2 text-sm text-foreground">
-              <input type="checkbox" checked={form.supportsAgentTimeEvolution} onChange={(event) => setForm((current) => ({ ...current, supportsAgentTimeEvolution: event.target.checked }))} disabled={isCreatingPlan} />
-              开启后，用户可以使用 Agent 时间演变功能
-            </label>
-            <div className="md:col-span-2">
-              <Button type="submit" disabled={isCreatingPlan}>
-                {editingPlanId ? '保存套餐' : isCreatingPlan ? '创建中...' : '创建套餐'}
-              </Button>
-            </div>
-          </form>
-          {feedback ? <p className="mt-3 text-sm text-muted-foreground">{feedback}</p> : null}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>套餐列表</CardTitle>
-          <CardDescription>仅展示未删除的套餐。</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {errorMessage ? (
-            <div className="flex flex-col gap-3">
-              <p className="text-sm text-destructive">{errorMessage}</p>
-              <div>
-                <Button type="button" variant="outline" onClick={onRetry}>重试</Button>
-              </div>
-            </div>
-          ) : (
-            <Spinner loading={isLoading} label="Loading plans..." className="rounded-md">
-              {plans.length === 0 ? (
-                <div className="text-sm text-muted-foreground">暂无套餐。</div>
-              ) : (
-                <SubscriptionPlansList
-                  plans={plans}
-                  updatingPlanId={updatingPlanId}
-                  disablingPlanId={disablingPlanId}
-                  deletingPlanId={deletingPlanId}
-                  onEditPlan={startEdit}
-                  onDisablePlan={(planId) => {
-                    void onDisablePlan(planId)
-                  }}
-                  onDeletePlan={(planId) => {
-                    void onDeletePlan(planId)
-                  }}
-                />
-              )}
-            </Spinner>
-          )}
-        </CardContent>
-      </Card>
-    </div>
-  )
+  return <div className="mx-auto flex w-full max-w-[1500px] flex-col gap-6 p-4 md:p-6">
+    <header className="flex flex-wrap items-start justify-between gap-4"><div><h1 className="text-2xl font-semibold tracking-tight">套餐管理</h1><p className="mt-2 text-sm leading-6 text-muted-foreground">配置套餐内含点数、有效期与可用权益，分配套餐后即可消费包含额度。</p></div><div className="flex flex-wrap gap-2"><Button variant="outline" disabled={state.isLoading || Boolean(state.error) || activeCount === 0 || busy} onClick={() => { setAssignment({ planId: '' }); setFeedback('') }}><UserPlus className="size-4" />分配套餐</Button><Button disabled={busy} onClick={() => { setEditor({ plan: null }); setFeedback('') }}><Plus className="size-4" />创建套餐</Button></div></header>
+    <SubscriptionNavigation active={view} onViewChange={setView} />
+    {view === 'requests' ? <PlanRequests active /> : <>
+    <dl className="grid grid-cols-3 gap-3">{[['全部套餐', state.plans.length], ['启用中', activeCount], ['已停用', state.plans.length - activeCount]].map(([label, value]) => <div key={label} className="rounded-lg border bg-card px-4 py-4"><dt className="text-xs text-muted-foreground">{label}</dt><dd className="mt-2 text-2xl font-semibold tabular-nums">{state.isLoading || state.error ? '—' : value}</dd></div>)}</dl>
+    <section className="space-y-4">
+      <div className="flex flex-wrap items-center gap-3"><div className="relative min-w-48 flex-1 sm:max-w-sm"><Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" /><Input aria-label="搜索套餐名称或编码" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索套餐名称或编码" className="pl-9" /></div><select aria-label="套餐状态" value={status} onChange={(event) => setStatus(event.target.value)} className="h-9 rounded-md border bg-background px-3 text-sm"><option value="all">全部状态</option><option value="active">启用中</option><option value="disabled">已停用</option></select><Button type="button" variant="ghost" size="sm" className="ml-auto" disabled={state.isFetching} onClick={() => { void state.refetch() }}><RefreshCw className="size-4" />刷新</Button></div>
+      {feedback ? <p role="status" className="rounded-lg border bg-muted/40 p-3 text-sm">{feedback}</p> : null}
+      {state.error ? <div role="alert" className="rounded-lg border border-destructive/30 p-5 text-sm text-destructive"><p>{subscriptionError(state.error)}</p><Button className="mt-3" type="button" variant="outline" disabled={state.isFetching} onClick={() => { void state.refetch() }}>重新加载</Button></div> : state.isLoading ? <p role="status" className="rounded-lg border py-14 text-center text-sm text-muted-foreground">正在读取套餐…</p> : plans.length ? <SubscriptionPlansList plans={plans} busy={busy} onEdit={(plan) => { setEditor({ plan }); setFeedback('') }} onAssign={(plan) => { setAssignment({ planId: plan.id }); setFeedback('') }} onAction={openAction} /> : <div className="rounded-lg border border-dashed py-14 text-center"><p className="text-sm font-medium">{state.plans.length ? '没有匹配的套餐' : '还没有套餐'}</p><p className="mt-2 text-sm text-muted-foreground">{state.plans.length ? '尝试其他关键词，或查看全部状态。' : '先创建套餐，再按用户 ID 或邮箱分配。'}</p></div>}
+      <p className="text-xs leading-6 text-muted-foreground">分配套餐即包含陪伴点，提高额度会自动补齐有效授权的本期差额，无需额外操作。已消费、已预占、原到期日与原额度周期保留，不补历史周期；降低额度不追回本期点数，后续周期按最新额度执行。</p>
+      <p className="text-xs leading-6 text-muted-foreground">其他权益按开通时的配置生效。停用或删除仅停止新的分配与续期，已有授权与历史记录保留。这里不自动收款或续费。</p>
+    </section>
+    </>}
+    {editor ? <SubscriptionPlanEditor plan={editor.plan} onCreate={state.createPlan} onUpdate={state.updatePlan} onClose={() => setEditor(null)} onSaved={(message) => { setFeedback(message); setEditor(null) }} /> : null}
+    {assignment ? <AssignSubscriptionSheet plans={state.plans} initialPlanId={assignment.planId} onClose={() => setAssignment(null)} onAssigned={(message) => { setFeedback(message); setAssignment(null) }} /> : null}
+    <Sheet open={Boolean(action)} onOpenChange={(open) => { if (!open && !busy) setAction(null) }}><SheetContent className="w-full sm:max-w-lg" showCloseButton={!busy} onEscapeKeyDown={(event) => { if (busy) event.preventDefault() }} onInteractOutside={(event) => { if (busy) event.preventDefault() }}>
+      <SheetHeader className="pr-10"><SheetTitle>{action ? `确认${actionLabels[action.kind]}套餐` : '套餐操作'}</SheetTitle><SheetDescription className="leading-6">{action?.kind === 'enable' ? '启用后，此套餐重新出现在可选列表，管理员可继续为用户分配或续期。' : action?.kind === 'delete' ? '软删除后，此套餐将从管理与可选列表移除，不能再分配或续期，当前界面不能恢复。已有授权的权益和原额度周期继续生效，后续周期按套餐最新额度更新，直至到期或手动撤销；历史保留，不触发退款。' : '停用后，此套餐不接受新的分配或续期。已有授权的权益和原额度周期继续生效，后续周期按套餐最新额度更新，直至到期或手动撤销。你可以随时重新启用。'}</SheetDescription></SheetHeader>
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-4">{action ? <div className="rounded-lg border p-4"><p className="font-medium">{action.plan.name}</p><p className="mt-2 break-all font-mono text-xs text-muted-foreground">{action.plan.code}</p></div> : null}{actionError ? <p role="alert" className="text-sm text-destructive">{actionError}</p> : null}</div>
+      <SheetFooter className="border-t sm:flex-row sm:justify-end"><Button type="button" variant="outline" disabled={busy} onClick={() => setAction(null)}>取消</Button><Button type="button" variant={action?.kind === 'delete' ? 'destructive' : 'default'} disabled={busy || !action} onClick={() => { void confirmAction() }}>{busy ? '处理中…' : action ? `确认${actionLabels[action.kind]}` : '确认'}</Button></SheetFooter>
+    </SheetContent></Sheet>
+  </div>
 }

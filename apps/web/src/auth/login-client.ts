@@ -2,6 +2,8 @@ import type { WebGithubTicketLoginRequest, WebPasswordLoginResponse } from '@rep
 import { saveClientSession } from '@/auth/client-session'
 import { getWebGithubAuthUrl, loginWithWebGithubTicket } from '@/auth/api'
 import { http } from '@/lib/http'
+import { readAuthNext,storeAuthNext } from '@/lib/companion-entry'
+import { readGrowthAttribution } from '@/lib/growth-events'
 
 const githubOAuthStateStorageKey = 'web:github-oauth-state'
 
@@ -11,11 +13,12 @@ export type WebLoginInput = {
 }
 
 export async function loginByApi(input: WebLoginInput) {
-  const response = await http.post<WebPasswordLoginResponse, WebLoginInput>('/auth/web/password/login', input)
+  const response = await http.post<WebPasswordLoginResponse, WebLoginInput>('/auth/web/password/login', input,{headers:{Authorization:''}})
   saveClientSession(response)
 }
 
 export async function redirectToGithubLogin() {
+  storeAuthNext(readAuthNext())
   const response = await getWebGithubAuthUrl()
 
   window.sessionStorage.setItem(githubOAuthStateStorageKey, response.state)
@@ -23,7 +26,7 @@ export async function redirectToGithubLogin() {
 }
 
 export async function loginByGithubTicket(input: WebGithubTicketLoginRequest) {
-  const response = await loginWithWebGithubTicket(input)
+  const response = await loginWithWebGithubTicket({...input,attribution:readGrowthAttribution()??undefined})
   saveClientSession(response)
 }
 

@@ -9,7 +9,7 @@ export const SubscriptionUserListItemSchema = z.object({
   id: z.string(),
   userId: z.string(),
   userName: z.string(),
-  userEmail: z.string().email(),
+  userEmail: z.string().email().nullable(),
   userStatus: z.enum(['active', 'suspended', 'deleted']),
   planId: z.string(),
   planCode: z.string(),
@@ -18,6 +18,11 @@ export const SubscriptionUserListItemSchema = z.object({
   planBillingPeriod: z.enum(['month', 'year', 'one_time']),
   assignedAtMs: z.number().int().nonnegative(),
   assignedByUserId: z.string().nullable(),
+  status: z.enum(['active', 'expired', 'revoked']),
+  expiresAtMs: z.number().int().nonnegative().nullable(),
+  creditStartAtMs: z.number().int().nonnegative().nullable(),
+  nextGrantAtMs: z.number().int().nonnegative().nullable(),
+  includedCreditUnits: z.number().int().nonnegative(),
 })
 
 export const SubscriptionUserListResponseSchema = z.object({

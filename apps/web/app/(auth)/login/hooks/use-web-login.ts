@@ -4,11 +4,7 @@ import type { WebPasswordLoginRequest } from '@repo/contracts'
 import { useMutation } from '@tanstack/react-query'
 import { useRouter } from 'next/navigation'
 import { loginByApi, redirectToGithubLogin } from '@/auth/login-client'
-
-export const seededWebAccount: WebPasswordLoginRequest = {
-  email: 'user01@example.com',
-  password: 'Admin123456!',
-}
+import { consumeAuthNext } from '@/lib/companion-entry'
 
 export function useWebLogin() {
   const router = useRouter()
@@ -16,7 +12,7 @@ export function useWebLogin() {
   const mutation = useMutation({
     mutationFn: (input: WebPasswordLoginRequest) => loginByApi(input),
     onSuccess: () => {
-      router.replace('/')
+      router.replace(consumeAuthNext())
     },
   })
   const githubMutation = useMutation({
@@ -35,7 +31,6 @@ export function useWebLogin() {
   }
 
   return {
-    seededWebAccount,
     error: mutation.error instanceof Error
       ? mutation.error.message
       : githubMutation.error instanceof Error
@@ -46,7 +41,7 @@ export function useWebLogin() {
     loginWithGithub: () => {
       mutation.reset()
       githubMutation.reset()
-      void githubMutation.mutateAsync()
+      githubMutation.mutate()
     },
     submit,
   }

@@ -15,7 +15,7 @@ import {
 } from '@repo/contracts'
 import { authUnauthorizedError } from '@/auth/errors'
 import { buildValidationErrorHandler } from '@/auth/http'
-import { verifyAccessToken } from '@/auth/jwt'
+import { requireWebAccessToken } from '@/auth/web-access'
 import {
   findUserAgentCompanionOwner,
   findUserAgentCompanionPrompt,
@@ -37,6 +37,8 @@ import { getApiEnv } from '@/env'
 import { createApiMeta } from '@/lib/api-meta'
 import { AppError } from '@/lib/app-error'
 import { executeConfiguredSkillTurnSafely } from '@/skills'
+import { beginBillingOperation } from '@/billing/service'
+import { createMeteredFetch, finishMeteredOperation, hashBillingRequest, markLatestMeteredCallDelivered, requireNewBillingOperation, resolveBillingProvider, type BillingFetchContext } from '@/billing/metered-fetch'
 
 const inboxChatRoute = new Hono<{ Bindings: ApiBindings }>()
 
@@ -45,12 +47,19 @@ type ChatCompletionMessage = {
   content: string
 }
 
+type ChatBillingContext = BillingFetchContext & {
+  delivered?: boolean
+  resultReference?: string
+  finishing?: Promise<unknown>
+}
+
 type ChatProviderConfig = {
   apiKey: string
   baseURL: string
   model: string
   wireApi: 'chat_completions' | 'responses'
   reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high'
+  billing?: ChatBillingContext
 }
 
 const emptyUpstreamMessage = '上游模型返回成功，但没有提供可展示的文本内容。请检查 LLM 协议、模型名与中转接口是否匹配。'
@@ -693,31 +702,6 @@ const conversationRelationshipStagePrompt = ChatPromptTemplate.fromMessages([
   ],
 ])
 
-async function requireWebAccessToken(c: Context<{ Bindings: ApiBindings }>) {
-  const authorization = c.req.header('authorization')
-
-  if (!authorization?.startsWith('Bearer ')) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const token = authorization.slice('Bearer '.length).trim()
-
-  if (!token) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const env = getApiEnv(c.env)
-
-  try {
-    return await verifyAccessToken({
-      token,
-      secret: env.JWT_ACCESS_SECRET,
-      expectedApp: 'web',
-    })
-  } catch {
-    throw authUnauthorizedError('Access token is invalid')
-  }
-}
 
 function resolveChatProviderConfig(params: {
   payload: {
@@ -815,7 +799,9 @@ async function fetchUpstreamChat(params: {
   signal: AbortSignal
 }) {
   const request = getUpstreamChatRequest(params.providerConfig, params.messages)
-  const upstream = await fetch(request.url, {
+  if (!params.providerConfig.billing) throw new Error('Missing billing context')
+  const meteredFetch = createMeteredFetch({ context: params.providerConfig.billing, phase: 'reply', billable: true, maxOutputTokens: 2048 })
+  const upstream = await meteredFetch(request.url, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${params.providerConfig.apiKey}`,
@@ -845,7 +831,7 @@ async function fetchUpstreamChat(params: {
     wireApi: 'responses',
   }
   const fallbackRequest = getUpstreamChatRequest(fallbackProviderConfig, params.messages)
-  const fallbackUpstream = await fetch(fallbackRequest.url, {
+  const fallbackUpstream = await meteredFetch(fallbackRequest.url, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${fallbackProviderConfig.apiKey}`,
@@ -1222,14 +1208,18 @@ function normalizeMemoryImportance(importance: number) {
   return Math.min(5, Math.max(1, Math.round(importance)))
 }
 
-function buildLangChainChatModel(providerConfig: ChatProviderConfig) {
+function buildLangChainChatModel(providerConfig: ChatProviderConfig, phase: string) {
+  if (!providerConfig.billing) throw new Error('Missing billing context')
   return new ChatOpenAI({
     model: providerConfig.model,
     apiKey: providerConfig.apiKey,
     temperature: 0,
+    maxRetries: 0,
+    maxTokens: 1024,
     useResponsesApi: providerConfig.wireApi === 'responses',
     configuration: {
       baseURL: providerConfig.baseURL.replace(/\/$/, ''),
+      fetch: createMeteredFetch({ context: providerConfig.billing, phase, billable: false, maxOutputTokens: 1024 }),
     },
     ...(providerConfig.reasoningEffort ? { reasoning: { effort: providerConfig.reasoningEffort } } : {}),
     ...(providerConfig.wireApi === 'responses' ? { zdrEnabled: true } : {}),
@@ -1388,7 +1378,7 @@ async function invokeLangChainMemoryCandidateJudgement(params: {
   assistantText: string
   signal?: AbortSignal
 }) {
-  const model = buildLangChainChatModel(params.providerConfig)
+  const model = buildLangChainChatModel(params.providerConfig, 'memory_candidate')
   const structuredModel = model.withStructuredOutput(AgentMemoryCandidateSchema, {
     name: 'agent_memory_candidate_judgement',
     method: params.method,
@@ -1441,7 +1431,7 @@ async function judgeAgentMemoryCandidateWithLangChain(params: {
     }
   }
 
-  console.warn('LangChain agent memory candidate judgement failed', lastError)
+  console.warn('LangChain agent memory candidate judgement failed', { name: lastError instanceof Error ? lastError.name : 'UnknownError' })
   return buildFallbackMemoryCandidate({
     userText,
     assistantText,
@@ -1460,7 +1450,7 @@ async function invokeLangChainMemoryExtraction(params: {
   assistantText: string
   signal?: AbortSignal
 }) {
-  const model = buildLangChainChatModel(params.providerConfig)
+  const model = buildLangChainChatModel(params.providerConfig, 'memory_extract')
   const structuredModel = model.withStructuredOutput(AgentMemoryExtractionSchema, {
     name: 'agent_memory_extraction',
     method: params.method,
@@ -1525,7 +1515,7 @@ async function invokeConversationSafetyAnalysis(params: {
   userText: string
   signal: AbortSignal
 }) {
-  const model = buildLangChainChatModel(params.providerConfig)
+  const model = buildLangChainChatModel(params.providerConfig, 'safety')
   const structuredModel = model.withStructuredOutput(ConversationSafetySchema, {
     name: 'conversation_safety_analysis',
     method: params.method,
@@ -1606,7 +1596,7 @@ async function analyzeConversationSafety(params: {
     }
   }
 
-  console.warn('LangChain conversation safety analysis failed', lastError)
+  console.warn('LangChain conversation safety analysis failed', { name: lastError instanceof Error ? lastError.name : 'UnknownError' })
   return normalizeConversationSafety(fallbackSafety)
 }
 
@@ -1851,7 +1841,7 @@ async function invokeConversationIntentAnalysis(params: {
   userText: string
   signal?: AbortSignal
 }) {
-  const model = buildLangChainChatModel(params.providerConfig)
+  const model = buildLangChainChatModel(params.providerConfig, 'intent')
   const structuredModel = model.withStructuredOutput(ConversationIntentSchema, {
     name: 'conversation_intent_analysis',
     method: params.method,
@@ -1892,7 +1882,7 @@ async function classifyConversationIntentWithLangChain(params: {
     }
   }
 
-  console.warn('LangChain conversation intent analysis failed', lastError)
+  console.warn('LangChain conversation intent analysis failed', { name: lastError instanceof Error ? lastError.name : 'UnknownError' })
   return normalizeConversationIntent(fallbackIntent, params.safety)
 }
 
@@ -1908,7 +1898,7 @@ async function invokeConversationEmotionAnalysis(params: {
   userText: string
   signal?: AbortSignal
 }) {
-  const model = buildLangChainChatModel(params.providerConfig)
+  const model = buildLangChainChatModel(params.providerConfig, 'emotion')
   const structuredModel = model.withStructuredOutput(ConversationEmotionSchema, {
     name: 'conversation_emotion_analysis',
     method: params.method,
@@ -1951,7 +1941,7 @@ async function detectConversationEmotionWithLangChain(params: {
     }
   }
 
-  console.warn('LangChain conversation emotion analysis failed', lastError)
+  console.warn('LangChain conversation emotion analysis failed', { name: lastError instanceof Error ? lastError.name : 'UnknownError' })
   return normalizeConversationEmotion(fallbackEmotion, params.safety)
 }
 
@@ -2049,7 +2039,7 @@ async function invokeConversationRelationshipStageAnalysis(params: {
   userText: string
   signal?: AbortSignal
 }) {
-  const model = buildLangChainChatModel(params.providerConfig)
+  const model = buildLangChainChatModel(params.providerConfig, 'relationship')
   const structuredModel = model.withStructuredOutput(ConversationRelationshipStageSchema, {
     name: 'conversation_relationship_stage_analysis',
     method: params.method,
@@ -2112,7 +2102,7 @@ async function analyzeRelationshipStageWithLangChain(params: {
     }
   }
 
-  console.warn('LangChain conversation relationship stage analysis failed', lastError)
+  console.warn('LangChain conversation relationship stage analysis failed', { name: lastError instanceof Error ? lastError.name : 'UnknownError' })
   return fallbackStage
 }
 
@@ -2959,7 +2949,7 @@ async function analyzeConversationUnderstanding(params: {
       }),
     }
   } catch (error) {
-    console.warn('LangGraph conversation understanding analysis failed', error)
+    console.warn('LangGraph conversation understanding analysis failed')
     const intent = normalizeConversationIntent(fallbackIntent, params.safety)
     const emotion = normalizeConversationEmotion(fallbackEmotion, params.safety)
     const relationshipStage = buildHeuristicRelationshipStage({
@@ -3014,11 +3004,13 @@ function toConversationAnalysisMetadata(params: {
 function toAssistantReplyQualityMetadata(params: {
   replyPolicy: ReplyPolicy | null
   guard: ReplyQualityGuard
+  billingOperationId?: string
 }) {
   return JSON.stringify({
     analysisVersion: 'reply-quality-guard-v1',
     replyPolicy: params.replyPolicy,
     guard: params.guard,
+    billingOperationId: params.billingOperationId,
   })
 }
 
@@ -3237,8 +3229,26 @@ async function persistAgentMemoriesFromTurn(params: {
 function scheduleAgentMemoryExtraction(params: Parameters<typeof persistAgentMemoriesFromTurn>[0] & {
   c: Context<{ Bindings: ApiBindings }>
 }) {
-  const task = persistAgentMemoriesFromTurn(params).catch((error) => {
-    console.warn('LangChain agent memory extraction failed', error)
+  const task = (async () => {
+    const parent = params.providerConfig.billing
+    if (!parent) return
+    const operation = await beginBillingOperation(parent.env, {
+      userId: params.userId, scene: 'internal', provider: parent.provider, model: parent.model,
+      credentialSource: parent.credentialSource, parentOperationId: parent.operation.id,
+      idempotencyKey: `memory:${parent.operation.id}`,
+      requestHash: await hashBillingRequest({ parent: parent.operation.id, sourceMessageId: params.sourceMessageId }),
+    })
+    if (operation.replay) return
+    const billing: BillingFetchContext = { env: parent.env, operation, provider: parent.provider, model: parent.model, credentialSource: parent.credentialSource, maxCalls: 6, deadlineAtMs: Date.now() + 90_000 }
+    try {
+      await persistAgentMemoriesFromTurn({ ...params, providerConfig: { ...params.providerConfig, billing } })
+      await finishMeteredOperation(billing, { success: true, delivered: false })
+    } catch (error) {
+      await finishMeteredOperation(billing, { success: false, delivered: false })
+      throw error
+    }
+  })().catch(() => {
+    console.warn('Agent memory extraction did not complete; usage remains recorded separately')
   })
 
   try {
@@ -3301,6 +3311,26 @@ async function saveLatestAssistantMessage(params: {
   })
 }
 
+function finishAssistantTurnBilling(billing: ChatBillingContext, uncertain = false) {
+  if (uncertain) billing.uncertain = true
+  const finish = async () => {
+    if (billing.delivered) {
+      try { await markLatestMeteredCallDelivered(billing, 'reply') }
+      catch { billing.uncertain = true }
+    }
+    return finishMeteredOperation(billing, {
+      success: billing.delivered === true,
+      delivered: billing.delivered === true,
+      resultReference: billing.resultReference,
+    })
+  }
+  // Stream cancellation and persistence may finish concurrently; never let an older
+  // undelivered snapshot overwrite a saved reply while usage remains reconciling.
+  const task = (billing.finishing ?? Promise.resolve()).catch(() => undefined).then(finish)
+  billing.finishing = task
+  return task
+}
+
 async function saveAssistantTurn(params: {
   c: Context<{ Bindings: ApiBindings }>
   userId: string
@@ -3318,6 +3348,8 @@ async function saveAssistantTurn(params: {
   recentMessages: Array<{ role: 'user' | 'assistant'; content: string }>
 }) {
   const message = normalizeStoredMessage(params.assistantText)
+  const billing = params.providerConfig.billing
+  const delivered = Boolean(message) && message !== emptyUpstreamMessage && message !== htmlUpstreamMessage
 
   if (!params.agentId || !params.conversationId || !message) {
     await saveLatestAssistantMessage({
@@ -3326,6 +3358,10 @@ async function saveAssistantTurn(params: {
       agentId: params.agentId,
       text: params.assistantText,
     })
+    if (billing) {
+      if (delivered) billing.delivered = true
+      await finishAssistantTurnBilling(billing)
+    }
     return
   }
 
@@ -3348,9 +3384,15 @@ async function saveAssistantTurn(params: {
     metadataJson: toAssistantReplyQualityMetadata({
       replyPolicy: params.replyPolicy,
       guard: replyQualityGuard,
+      billingOperationId: billing?.operation.id,
     }),
     nowMs,
   })
+  // Once stored, the reply remains delivered even if summary/statistics writes fail.
+  if (billing && delivered) {
+    billing.delivered = true
+    billing.resultReference = `agent-message:${assistantMessageId}`
+  }
   const nextSummary = buildConversationSummary({
     previousSummary: params.previousSummary,
     recentMessages: params.recentMessages,
@@ -3373,6 +3415,9 @@ async function saveAssistantTurn(params: {
     agentId: params.agentId,
     text: message,
   })
+  if (billing) {
+    await finishAssistantTurnBilling(billing)
+  }
 
   if (!params.allowMemoryExtraction) {
     return
@@ -3583,6 +3628,21 @@ inboxChatRoute.post(
       .reverse()
       .find((message) => message.role === 'user' && extractText(message))
     const latestUserText = latestPayloadUserMessage ? normalizeStoredMessage(extractText(latestPayloadUserMessage)) : ''
+    const provider = resolveBillingProvider(providerConfig.baseURL)
+    const credentialSource = payload.llmConfig ? 'byok' as const : 'platform' as const
+    const operation = await beginBillingOperation(c.env, {
+      userId: claims.sub, sessionId: claims.sid, scene: 'single_chat', provider, model: providerConfig.model, credentialSource,
+      idempotencyKey: c.req.header('Idempotency-Key') ?? crypto.randomUUID(),
+      requestHash: await hashBillingRequest(payload),
+    })
+    c.header('X-Billing-Operation-Id', operation.id)
+    c.header('Cache-Control', 'no-store')
+    requireNewBillingOperation(operation)
+    const billing: ChatBillingContext = { env: c.env, operation, provider, model: providerConfig.model, credentialSource, maxCalls: 14 }
+    providerConfig.billing = billing
+    const turnController = new AbortController()
+    const turnSignal = AbortSignal.any([c.req.raw.signal, turnController.signal])
+    try {
     const safety = await analyzeConversationSafety({
       providerConfig,
       agentName: payload.conversation.name,
@@ -3590,7 +3650,7 @@ inboxChatRoute.post(
       activeMemories,
       recentMessages: storedRecentMessages,
       userText: latestUserText,
-      signal: c.req.raw.signal,
+      signal: turnSignal,
     })
     const boundaryResponse = buildBoundaryResponse(safety)
     const understanding = boundaryResponse
@@ -3605,7 +3665,7 @@ inboxChatRoute.post(
           conversationSummary: ownedConversation?.conversation.summary ?? null,
           messageCount: ownedConversation?.conversation.messageCount ?? storedRecentMessages.length,
           userText: latestUserText,
-          signal: c.req.raw.signal,
+          signal: turnSignal,
         })
     const intent = understanding?.intent ?? null
     const emotion = understanding?.emotion ?? null
@@ -3762,7 +3822,7 @@ inboxChatRoute.post(
     const upstreamResult = await fetchUpstreamChat({
       providerConfig,
       messages,
-      signal: c.req.raw.signal,
+      signal: turnSignal,
     })
     const upstream = upstreamResult.upstream
     const effectiveProviderConfig: ChatProviderConfig = {
@@ -3771,6 +3831,7 @@ inboxChatRoute.post(
     }
 
     if (!upstream.ok) {
+      await upstream.body?.cancel()
       console.warn('Chat stream failed', {
         status: upstream.status,
         wireApi: upstreamResult.wireApi,
@@ -3817,11 +3878,13 @@ inboxChatRoute.post(
       }))
     }
 
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined
     const textStream = new ReadableStream<Uint8Array>({
       async start(controller) {
         const encoder = new TextEncoder()
         const decoder = new TextDecoder()
         const reader = upstream.body?.getReader()
+        activeReader = reader
         let buffer = ''
         let closed = false
         let hasContent = false
@@ -3940,12 +4003,24 @@ inboxChatRoute.post(
             controller.close()
           }
         } catch (error) {
+          await reader.cancel(error).catch(() => undefined)
+          await finishAssistantTurnBilling(billing, !billing.delivered).catch(() => undefined)
           controller.error(error)
+        }
+      },
+      async cancel(reason) {
+        turnController.abort(reason)
+        try { await activeReader?.cancel(reason) } finally {
+          await finishAssistantTurnBilling(billing, !billing.delivered)
         }
       },
     })
 
     return buildTextStreamResponse(textStream)
+    } catch (error) {
+      await finishAssistantTurnBilling(billing).catch(() => undefined)
+      throw error
+    }
   },
 )
 

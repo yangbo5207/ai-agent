@@ -28,6 +28,7 @@ export const AgentGroupChatMessageSchema = z.object({
 export const AgentGroupChatSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1).max(120),
+  imageKey: z.string().max(300).nullable().default(null),
   summary: z.string().max(2000).nullable(),
   messageCount: z.number().int().nonnegative(),
   lastMessageAtMs: z.number().int().nonnegative().nullable(),
@@ -76,6 +77,7 @@ export const SendAgentGroupChatMessageRequestSchema = z.object({
 })
 
 export const SendAgentGroupChatMessageResponseSchema = z.object({
+  operationId: z.string().optional(),
   userMessage: AgentGroupChatMessageSchema,
   agentMessages: z.array(AgentGroupChatMessageSchema),
   groupChat: AgentGroupChatSchema,

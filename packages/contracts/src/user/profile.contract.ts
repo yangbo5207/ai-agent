@@ -1,5 +1,9 @@
 import { z } from 'zod'
 
+export const UpdateUserProfileRequestSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+}).strict()
+
 export const UserProfileResponseSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -12,4 +16,5 @@ export const UserProfileResponseSchema = z.object({
   lastLoginAtMs: z.number().int().nonnegative().nullable(),
 })
 
+export type UpdateUserProfileRequest = z.infer<typeof UpdateUserProfileRequestSchema>
 export type UserProfileResponse = z.infer<typeof UserProfileResponseSchema>

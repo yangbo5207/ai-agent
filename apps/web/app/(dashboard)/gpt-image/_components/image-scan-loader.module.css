@@ -1,0 +1,67 @@
+.root {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  isolation: isolate;
+}
+.matrix {
+  position: absolute;
+  inset: clamp(20px, 5%, 44px);
+  display: grid;
+  grid-template-columns: repeat(21, 4px);
+  grid-template-rows: repeat(13, 4px);
+  align-content: space-between;
+  justify-content: space-between;
+}
+.dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  background: currentColor;
+  opacity: 0.12;
+  animation: matrix-point var(--scan-duration) ease-in-out infinite;
+  animation-delay: var(--scan-delay);
+  will-change: transform, opacity;
+}
+.dot[data-accent="true"] { box-shadow: 0 0 6px currentColor; }
+@keyframes matrix-point {
+  0%, 67%, 100% { opacity: 0.1; transform: scale(0.82); }
+  31% { opacity: var(--scan-intensity); transform: scale(var(--scan-scale)); }
+  46% { opacity: 0.28; transform: scale(0.94); }
+}
+.dot[data-pattern="1"] { animation-name: matrix-point-b; }
+.dot[data-pattern="2"] { animation-name: matrix-point-c; }
+.dot[data-pattern="3"] { animation-name: matrix-point-d; }
+.dot[data-pattern="4"] { animation-name: matrix-point-e; }
+.dot[data-pattern="5"] { animation-name: matrix-point-f; }
+@keyframes matrix-point-b {
+  0%, 38%, 100% { opacity: 0.09; transform: scale(0.8); }
+  57% { opacity: var(--scan-intensity); transform: scale(var(--scan-scale)); }
+  73% { opacity: 0.2; transform: scale(0.9); }
+}
+@keyframes matrix-point-c {
+  0%, 76%, 100% { opacity: 0.08; transform: scale(0.78); }
+  14% { opacity: 0.3; transform: scale(0.94); }
+  23% { opacity: var(--scan-intensity); transform: scale(var(--scan-scale)); }
+  36% { opacity: 0.14; transform: scale(0.86); }
+}
+@keyframes matrix-point-d {
+  0%, 52%, 100% { opacity: 0.1; transform: scale(0.84); }
+  68% { opacity: var(--scan-intensity); transform: scale(var(--scan-scale)); }
+  83% { opacity: 0.24; transform: scale(0.92); }
+}
+@keyframes matrix-point-e {
+  0%, 29%, 100% { opacity: 0.08; transform: scale(0.8); }
+  43% { opacity: var(--scan-intensity); transform: scale(var(--scan-scale)); }
+  51% { opacity: 0.34; transform: scale(0.98); }
+  64% { opacity: 0.11; transform: scale(0.84); }
+}
+@keyframes matrix-point-f {
+  0%, 61%, 100% { opacity: 0.09; transform: scale(0.8); }
+  9% { opacity: var(--scan-intensity); transform: scale(var(--scan-scale)); }
+  20% { opacity: 0.18; transform: scale(0.88); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dot { animation: none; }
+  .dot:nth-child(3n) { opacity: 0.65; transform: scale(1.12); }
+}

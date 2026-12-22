@@ -3,6 +3,7 @@ import {
   BizCode,
   WebGithubAuthUrlResponseSchema,
   WebGithubTicketLoginResponseSchema,
+  type GrowthAttribution,
 } from '@repo/contracts'
 import type { Context } from 'hono'
 import type { ApiBindings } from '@/bindings'
@@ -14,8 +15,6 @@ import { getIp, getUserAgent, normalizeEmail } from '@/auth/request-context'
 import {
   consumeOauthLoginTicket,
   createGithubWebUser,
-  createWebSession,
-  ensureUserHasRole,
   findPrimaryEmailIdByUserId,
   findRoleIdByCode,
   findUserByNormalizedEmail,
@@ -24,7 +23,6 @@ import {
   getWebApplicationId,
   getWebRolesForUser,
   insertOauthLoginTicket,
-  insertRefreshToken,
   isGithubLoginEnabledForWeb,
   linkGithubAccountToUser,
   updateUserAvatarKey,
@@ -32,6 +30,8 @@ import {
 import { hashTokenJti } from '@/auth/token-hash'
 import { AppError } from '@/lib/app-error'
 import { assertAvatarFile, buildUserAvatarKey } from '@/lib/avatar-storage'
+import { enrollNewUserTrial, recordGrowthAttribution } from '@/growth/service'
+import { limitWebAuth } from '@/auth/rate-limit'
 
 const githubAuthorizeUrl = 'https://github.com/login/oauth/authorize'
 const githubAccessTokenUrl = 'https://github.com/login/oauth/access_token'
@@ -180,11 +180,10 @@ async function fetchGithubJson<T>(url: string, accessToken: string): Promise<T> 
   return await response.json() as T
 }
 
-function pickVerifiedGithubEmail(user: GithubUser, emails: GithubEmail[]) {
+function pickVerifiedGithubEmail(emails: GithubEmail[]) {
   const primaryEmail = emails.find((item) => item.primary && item.verified)
   const firstVerifiedEmail = emails.find((item) => item.verified)
-  const fallbackEmail = user.email ? { email: user.email, verified: true } : null
-  const selectedEmail = primaryEmail ?? firstVerifiedEmail ?? fallbackEmail
+  const selectedEmail = primaryEmail ?? firstVerifiedEmail
 
   if (!selectedEmail?.email) {
     throw new AppError(BizCode.AUTH_UNAUTHORIZED, 'GitHub account has no verified email', 401)
@@ -270,7 +269,7 @@ async function resolveGithubWebUser(params: {
       throw authUnauthorizedError('GitHub account is not available')
     }
 
-    return existingGithubUser.userId
+    return {userId:existingGithubUser.userId,isNewUser:false}
   }
 
   const normalizedEmail = normalizeEmail(params.email)
@@ -285,6 +284,11 @@ async function resolveGithubWebUser(params: {
     if (existingEmailUser.userStatus !== 'active') {
       throw authUnauthorizedError('GitHub account is not available')
     }
+    // A password registration does not prove ownership of its email. Linking it
+    // automatically would let an earlier email squatter keep a victim's account.
+    const verified=await params.c.env.DB.prepare('SELECT is_verified FROM user_emails WHERE id=?').bind(existingEmailUser.emailId).first<{is_verified:number}>()
+    if(!verified?.is_verified) throw authUnauthorizedError('此邮箱需要先使用原登录方式或完成账户恢复，暂不能自动关联 GitHub。')
+    if(!(await getWebRolesForUser(db,existingEmailUser.userId)).includes('web_user')) throw authUnauthorizedError('GitHub account is not available')
 
     await linkGithubAccountToUser({
       db,
@@ -295,20 +299,12 @@ async function resolveGithubWebUser(params: {
       providerLogin,
       nowMs,
     })
-    await ensureUserHasRole({
-      db,
-      bindingId: uuidv7(),
-      userId: existingEmailUser.userId,
-      roleId: webRoleId,
-      nowMs,
-    })
-
-    return existingEmailUser.userId
+    return {userId:existingEmailUser.userId,isNewUser:false}
   }
 
   const userId = uuidv7()
   const emailId = uuidv7()
-  const displayName = params.githubUser.name?.trim() || params.githubUser.login || params.email
+  const displayName = (params.githubUser.name?.trim() || params.githubUser.login || params.email).slice(0,120)
 
   await createGithubWebUser({
     db,
@@ -325,48 +321,26 @@ async function resolveGithubWebUser(params: {
     nowMs,
   })
 
-  return userId
+  try { await enrollNewUserTrial(params.c.env,userId) } catch { console.warn('New account trial enrollment deferred') }
+  return {userId,isNewUser:true}
 }
 
 async function issueWebSessionForUser(params: {
   c: Context<{ Bindings: ApiBindings }>
   userId: string
+  ticketId: string
+  ticketExpiresAtMs: number
 }) {
   const { c, userId } = params
   const db = getDb(c.env.DB)
   const env = getApiEnv(c.env)
   const roles = await getWebRolesForUser(db, userId)
 
-  if (!roles.includes('web_user')) {
-    const webRoleId = await findRoleIdByCode(db, 'web_user')
-
-    if (!webRoleId) {
-      throw adminRoleRequiredError()
-    }
-
-    await ensureUserHasRole({
-      db,
-      bindingId: uuidv7(),
-      userId,
-      roleId: webRoleId,
-      nowMs: Date.now(),
-    })
-  }
-
-  const nextRoles = roles.includes('web_user') ? roles : await getWebRolesForUser(db, userId)
+  if (!roles.includes('web_user')) throw authUnauthorizedError('GitHub account is not available')
   const applicationId = await getWebApplicationId(db)
   const nowMs = Date.now()
   const refreshExpiresAtMs = nowMs + env.REFRESH_TOKEN_TTL_SEC * 1000
-  const session = await createWebSession({
-    db,
-    userId,
-    applicationId,
-    userAgent: getUserAgent(c),
-    ip: getIp(c),
-    nowMs,
-    expiresAtMs: refreshExpiresAtMs,
-    roles: nextRoles,
-  })
+  const session = {sessionId:uuidv7(),userId,app:'web' as const,roles,expiresAtMs:refreshExpiresAtMs}
   const tokenPair = await issueTokenPair({
     session,
     accessSecret: env.JWT_ACCESS_SECRET,
@@ -375,15 +349,15 @@ async function issueWebSessionForUser(params: {
     refreshTtlSec: env.REFRESH_TOKEN_TTL_SEC,
   })
 
-  await insertRefreshToken({
-    db,
-    tokenId: tokenPair.refreshJti,
-    sessionId: session.sessionId,
-    jtiHash: await hashTokenJti(tokenPair.refreshJti),
-    parentTokenId: null,
-    issuedAtMs: nowMs,
-    expiresAtMs: refreshExpiresAtMs,
-  })
+  try {
+    // Recovery expires even consumed tickets. This predicate and refresh-token
+    // FK keep a concurrently revoked account/ticket from minting a new session.
+    await c.env.DB.batch([
+      c.env.DB.prepare("INSERT INTO auth_sessions(id,user_id,application_id,session_type,user_agent,ip,last_seen_at_ms,created_at_ms,expires_at_ms) SELECT ?,u.id,?,'web',?,?,?,?,? FROM users u WHERE u.id=? AND u.status='active' AND EXISTS(SELECT 1 FROM oauth_login_tickets t WHERE t.id=? AND t.user_id=u.id AND t.application_id=? AND t.used_at_ms IS NOT NULL AND t.expires_at_ms=? AND t.expires_at_ms>?) AND EXISTS(SELECT 1 FROM user_role_bindings b JOIN roles r ON r.id=b.role_id JOIN applications a ON a.id=r.application_id WHERE b.user_id=u.id AND b.status='active' AND r.status='active' AND r.code='web_user' AND a.id=? AND a.status='active')").bind(session.sessionId,applicationId,getUserAgent(c),getIp(c),nowMs,nowMs,refreshExpiresAtMs,userId,params.ticketId,applicationId,params.ticketExpiresAtMs,Date.now(),applicationId),
+      c.env.DB.prepare('INSERT INTO refresh_tokens(id,session_id,jti_hash,issued_at_ms,expires_at_ms) VALUES(?,?,?,?,?)').bind(tokenPair.refreshJti,session.sessionId,await hashTokenJti(tokenPair.refreshJti),nowMs,refreshExpiresAtMs),
+      c.env.DB.prepare('UPDATE users SET last_login_at_ms=?,updated_at_ms=? WHERE id=?').bind(nowMs,nowMs,userId),
+    ])
+  } catch { throw authUnauthorizedError('GitHub login ticket is no longer available') }
 
   return WebGithubTicketLoginResponseSchema.parse({
     accessToken: tokenPair.accessToken,
@@ -396,6 +370,7 @@ async function issueWebSessionForUser(params: {
 }
 
 export async function buildWebGithubAuthUrl(c: Context<{ Bindings: ApiBindings }>) {
+  await limitWebAuth(c,'oauth')
   const db = getDb(c.env.DB)
 
   if (!(await isGithubLoginEnabledForWeb(db))) {
@@ -448,8 +423,8 @@ export async function handleWebGithubCallback(c: Context<{ Bindings: ApiBindings
       fetchGithubJson<GithubUser>(githubUserUrl, accessToken),
       fetchGithubJson<GithubEmail[]>(githubUserEmailsUrl, accessToken),
     ])
-    const email = pickVerifiedGithubEmail(githubUser, githubEmails)
-    const userId = await resolveGithubWebUser({ c, githubUser, email })
+    const email = pickVerifiedGithubEmail(githubEmails)
+    const {userId,isNewUser} = await resolveGithubWebUser({ c, githubUser, email })
     await syncGithubAvatarIfMissing({ c, userId, avatarUrl: githubUser.avatar_url })
     const db = getDb(c.env.DB)
     const applicationId = await getWebApplicationId(db)
@@ -463,17 +438,15 @@ export async function handleWebGithubCallback(c: Context<{ Bindings: ApiBindings
       userId,
       applicationId,
       provider: 'github',
+      isNewUser,
       createdAtMs: nowMs,
       expiresAtMs: nowMs + oauthTicketTtlMs,
     })
 
     callbackResultUrl.searchParams.set('ticket', ticket)
     callbackResultUrl.searchParams.set('state', state)
-  } catch (oauthError) {
-    callbackResultUrl.searchParams.set(
-      'error',
-      oauthError instanceof Error ? oauthError.message : 'GitHub login failed',
-    )
+  } catch {
+    callbackResultUrl.searchParams.set('error', 'GitHub login could not be completed')
   }
 
   return c.redirect(callbackResultUrl.toString())
@@ -482,7 +455,9 @@ export async function handleWebGithubCallback(c: Context<{ Bindings: ApiBindings
 export async function handleWebGithubTicketLogin(params: {
   c: Context<{ Bindings: ApiBindings }>
   ticket: string
+  attribution?:GrowthAttribution
 }) {
+  await limitWebAuth(params.c,'ticket')
   const db = getDb(params.c.env.DB)
   const ticket = await consumeOauthLoginTicket({
     db,
@@ -500,9 +475,14 @@ export async function handleWebGithubTicketLogin(params: {
   if (!primaryEmailId) {
     throw authUnauthorizedError('GitHub account profile is unavailable')
   }
+  if(ticket.isNewUser) {
+    try { await recordGrowthAttribution(params.c.env,ticket.userId,params.attribution) } catch { console.warn('Registration attribution deferred') }
+  }
 
   return issueWebSessionForUser({
     c: params.c,
     userId: ticket.userId,
+    ticketId: ticket.ticketId,
+    ticketExpiresAtMs: ticket.expiresAtMs,
   })
 }

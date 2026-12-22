@@ -1,4 +1,4 @@
-import { Hono, type Context } from 'hono'
+import { Hono } from 'hono'
 import { zValidator } from '@hono/zod-validator'
 import {
   BizCode,
@@ -7,39 +7,19 @@ import {
   buildSuccess,
   type LlmTestConnectionRequest,
 } from '@repo/contracts'
-import { authUnauthorizedError } from '@/auth/errors'
 import { buildValidationErrorHandler } from '@/auth/http'
-import { verifyAccessToken } from '@/auth/jwt'
+import { requireWebAccessToken } from '@/auth/web-access'
 import type { ApiBindings } from '@/bindings'
-import { getApiEnv } from '@/env'
+import { beginBillingOperation } from '@/billing/service'
+import {
+  createMeteredFetch, finishMeteredOperation, hashBillingRequest, markLatestMeteredCallDelivered,
+  requireNewBillingOperation, resolveBillingProvider, type BillingFetchContext,
+} from '@/billing/metered-fetch'
 import { createApiMeta } from '@/lib/api-meta'
 import { AppError } from '@/lib/app-error'
 
 const llmTestConnectionRoute = new Hono<{ Bindings: ApiBindings }>()
 
-async function requireWebAccessToken(c: Context<{ Bindings: ApiBindings }>) {
-  const authorization = c.req.header('authorization')
-
-  if (!authorization?.startsWith('Bearer ')) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  const token = authorization.slice('Bearer '.length).trim()
-
-  if (!token) {
-    throw authUnauthorizedError('Access token is required')
-  }
-
-  try {
-    return await verifyAccessToken({
-      token,
-      secret: getApiEnv(c.env).JWT_ACCESS_SECRET,
-      expectedApp: 'web',
-    })
-  } catch {
-    throw authUnauthorizedError('Access token is invalid')
-  }
-}
 
 function buildEndpoint(config: LlmTestConnectionRequest['config']) {
   const url = new URL(config.baseURL)
@@ -74,61 +54,115 @@ function buildRequestBody(config: LlmTestConnectionRequest['config']) {
   }
 }
 
-async function getUpstreamErrorMessage(response: Response) {
-  const text = await response.text().catch(() => '')
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
 
-  if (!text) {
-    return null
+function getUpstreamErrorMessage(body: unknown, apiKey: string) {
+  if (!isRecord(body)) return null
+  const message = isRecord(body.error) ? body.error.message : body.message
+  if (typeof message !== 'string' || !message.trim()) return null
+
+  return message.split(apiKey).join('[redacted]')
+    .replace(/Bearer\s+[^\s"'<>]+/gi, 'Bearer [redacted]')
+    .slice(0, 240)
+}
+
+function isProtocolResponse(body: unknown, protocol: LlmTestConnectionRequest['config']['wireApi']) {
+  if (!isRecord(body) || body.error != null || ['failed', 'cancelled', 'canceled'].includes(String(body.status))) {
+    return false
   }
 
-  try {
-    const body = JSON.parse(text) as { error?: { message?: string }; message?: string }
-    return body.error?.message ?? body.message ?? null
-  } catch {
-    return text.slice(0, 240)
+  if (protocol === 'responses') {
+    // A token-limited, incomplete response still proves the protocol request was accepted.
+    return body.object === 'response' && Array.isArray(body.output)
   }
+
+  return Array.isArray(body.choices)
+    && body.choices.some((choice) => isRecord(choice) && isRecord(choice.message))
 }
 
 llmTestConnectionRoute.post(
   '/',
   zValidator('json', LlmTestConnectionRequestSchema, buildValidationErrorHandler('Invalid LLM connection payload')),
   async (c) => {
-    await requireWebAccessToken(c)
+    const claims = await requireWebAccessToken(c)
 
     const payload = c.req.valid('json')
-    const startedAt = Date.now()
-    const response = await fetch(buildEndpoint(payload.config), {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${payload.config.apiKey}`,
-      },
-      body: JSON.stringify(buildRequestBody(payload.config)),
-    }).catch((error) => {
-      throw new AppError(
-        BizCode.SYSTEM_UPSTREAM_TIMEOUT,
-        error instanceof Error ? error.message : 'LLM upstream request failed',
-        504,
-      )
+    const provider = resolveBillingProvider(payload.config.baseURL)
+    const operation = await beginBillingOperation(c.env, {
+      userId: claims.sub, sessionId: claims.sid, scene: 'connection_test', provider, model: payload.config.model, credentialSource: 'byok',
+      idempotencyKey: c.req.header('Idempotency-Key') ?? crypto.randomUUID(),
+      requestHash: await hashBillingRequest(payload),
     })
-
-    if (!response.ok) {
-      const upstreamMessage = await getUpstreamErrorMessage(response)
-
-      throw new AppError(
-        BizCode.SYSTEM_UPSTREAM_TIMEOUT,
-        upstreamMessage ?? `LLM upstream failed, HTTP ${response.status}`,
-        504,
-      )
+    c.header('X-Billing-Operation-Id', operation.id)
+    if (operation.replay && operation.resultReference) {
+      const res = LlmTestConnectionResponseSchema.parse(JSON.parse(operation.resultReference))
+      return c.json(buildSuccess(res, createApiMeta()))
     }
+    requireNewBillingOperation(operation)
+    const billing: BillingFetchContext = { env: c.env, operation, provider, model: payload.config.model,
+      credentialSource: 'byok', maxCalls: 1, maxInputBytes: 4000 }
+    const meteredFetch = createMeteredFetch({ context: billing, phase: 'connection_test', billable: false, maxOutputTokens: 16 })
+    const startedAt = Date.now()
+    const controller = new AbortController()
+    const requestSignal = c.req.raw.signal
+    const abortFromRequest = () => controller.abort()
+    let timedOut = false
+    const timeout = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, 30_000)
+    requestSignal.addEventListener('abort', abortFromRequest, { once: true })
+    if (requestSignal.aborted) controller.abort()
 
-    const res = LlmTestConnectionResponseSchema.parse({
-      protocol: payload.config.wireApi,
-      latencyMs: Date.now() - startedAt,
-      upstreamStatus: response.status,
-    })
+    try {
+      const response = await meteredFetch(buildEndpoint(payload.config), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${payload.config.apiKey}`,
+        },
+        body: JSON.stringify(buildRequestBody(payload.config)),
+        signal: controller.signal,
+      })
+      const text = await response.text()
+      let body: unknown = null
+      try { body = JSON.parse(text) } catch { /* Non-JSON responses cannot confirm an LLM connection. */ }
 
-    return c.json(buildSuccess(res, createApiMeta()))
+      if (!response.ok || !isProtocolResponse(body, payload.config.wireApi)) {
+        const upstreamMessage = getUpstreamErrorMessage(body, payload.config.apiKey)
+        throw new AppError(
+          BizCode.SYSTEM_UPSTREAM_TIMEOUT,
+          upstreamMessage ?? (response.ok
+            ? 'LLM upstream did not return a valid response for the selected protocol'
+            : `LLM upstream failed, HTTP ${response.status}`),
+          504,
+        )
+      }
+
+      const res = LlmTestConnectionResponseSchema.parse({
+        protocol: payload.config.wireApi,
+        latencyMs: Date.now() - startedAt,
+        upstreamStatus: response.status,
+      })
+      await markLatestMeteredCallDelivered(billing, 'connection_test')
+      await finishMeteredOperation(billing, { success: true, delivered: true, resultReference: JSON.stringify(res) })
+      return c.json(buildSuccess(res, createApiMeta()))
+    } catch (error) {
+      await finishMeteredOperation(billing, { success: false, delivered: false })
+      if (error instanceof AppError) throw error
+      throw new AppError(
+        BizCode.SYSTEM_UPSTREAM_TIMEOUT,
+        timedOut ? 'LLM connection test timed out after 30 seconds'
+          : requestSignal.aborted ? 'LLM connection test was cancelled'
+          : 'LLM upstream request failed',
+        504,
+      )
+    } finally {
+      clearTimeout(timeout)
+      requestSignal.removeEventListener('abort', abortFromRequest)
+    }
   },
 )
 

@@ -41,13 +41,24 @@ function createConfigId() {
   return `llm-${Date.now()}-${Math.random().toString(16).slice(2)}`
 }
 
+function inferLegacyWireApi(baseURL: string): NonNullable<InboxChatLlmConfig["wireApi"]> {
+  try {
+    const hostname = new URL(baseURL).hostname.toLowerCase()
+    return hostname === "tocodex.space" || hostname.endsWith(".tocodex.space")
+      ? "responses"
+      : "chat_completions"
+  } catch {
+    return "chat_completions"
+  }
+}
+
 function normalizeConfigItem(input: LocalLlmConfigItem): LocalLlmConfigItem {
   const nowMs = Date.now()
   const name = input.name?.trim() || input.providerName?.trim() || input.model.trim() || "OpenAI Compatible"
-  const baseURL = input.baseURL.trim().replace(/\/$/, "")
-  const wireApi = input.wireApi === "responses" || baseURL.includes("tocodex.space")
-    ? "responses"
-    : "chat_completions"
+  const baseURL = input.baseURL.trim().replace(/\/+$/, "")
+  const wireApi = input.wireApi === undefined
+    ? inferLegacyWireApi(baseURL)
+    : input.wireApi === "responses" ? "responses" : "chat_completions"
   const reasoningEffort = ["minimal", "low", "medium", "high"].includes(input.reasoningEffort ?? "")
     ? input.reasoningEffort
     : undefined
@@ -111,6 +122,8 @@ function readLegacyLocalLlmConfig(): LocalLlmConfigStore | null {
       baseURL: parsed.baseURL,
       model: parsed.model,
       apiKey: parsed.apiKey,
+      wireApi: parsed.wireApi,
+      reasoningEffort: parsed.reasoningEffort,
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
     })

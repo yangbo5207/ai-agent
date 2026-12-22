@@ -1,0 +1,6 @@
+{
+  "$schema": "../api/node_modules/wrangler/config-schema.json",
+  "name": "ai-agent-web",
+  "compatibility_date": "2026-10-23",
+  "pages_build_output_dir": "./out"
+}

@@ -1,5 +1,6 @@
 import { uuidv7 } from 'uuidv7'
 import { Hono, type Context } from 'hono'
+import { and, eq } from 'drizzle-orm'
 import {
   AvatarUploadResponseSchema,
   BizCode,
@@ -9,6 +10,7 @@ import {
   LatestDefaultAvatarResponseSchema,
   SetCurrentDefaultAvatarRequestSchema,
   SetCurrentDefaultAvatarResponseSchema,
+  UpdateUserProfileRequestSchema,
   UserListQuerySchema,
   UserListResponseSchema,
   UserProfileResponseSchema,
@@ -18,6 +20,7 @@ import { zValidator } from '@hono/zod-validator'
 import { authUnauthorizedError } from '@/auth/errors'
 import { buildValidationErrorHandler } from '@/auth/http'
 import { verifyAccessToken } from '@/auth/jwt'
+import { requireActiveWebSession } from '@/auth/web-access'
 import { hashPassword } from '@/auth/password'
 import { normalizeEmail } from '@/auth/request-context'
 import {
@@ -32,6 +35,7 @@ import {
 } from '@/auth/repository'
 import type { ApiBindings } from '@/bindings'
 import { getDb } from '@/db/client'
+import { users } from '@/db/schema'
 import { getApiEnv } from '@/env'
 import { createApiMeta } from '@/lib/api-meta'
 import { AppError } from '@/lib/app-error'
@@ -70,7 +74,9 @@ async function requireAdminAccessToken(c: Context<{ Bindings: ApiBindings }>) {
 }
 
 async function requireProfileAccessToken(c: Context<{ Bindings: ApiBindings }>) {
-  return requireAccessToken(c, ['admin', 'web'])
+  const claims = await requireAccessToken(c, ['admin', 'web'])
+  if (claims.app === 'web') await requireActiveWebSession(c, claims)
+  return claims
 }
 
 userRoute.get('/profile', async (c) => {
@@ -85,6 +91,47 @@ userRoute.get('/profile', async (c) => {
 
   return c.json(buildSuccess(res, createApiMeta()))
 })
+
+userRoute.patch(
+  '/profile',
+  zValidator('json', UpdateUserProfileRequestSchema, buildValidationErrorHandler('Invalid profile payload')),
+  async (c) => {
+    const claims = await requireProfileAccessToken(c)
+    const db = getDb(c.env.DB)
+    const profile = await findUserProfileById(db, claims.sub)
+
+    if (!profile) {
+      throw authUnauthorizedError('Profile is unavailable')
+    }
+
+    if (profile.status !== 'active') {
+      throw new AppError(BizCode.AUTH_FORBIDDEN, 'Account is not active', 403)
+    }
+
+    const { name } = c.req.valid('json')
+    const updated = await db.update(users)
+      .set({ displayName: name, updatedAtMs: Date.now() })
+      .where(and(eq(users.id, claims.sub), eq(users.status, 'active')))
+      .returning({ id: users.id })
+
+    if (!updated.length) {
+      throw new AppError(BizCode.AUTH_FORBIDDEN, 'Account is not active', 403)
+    }
+
+    const updatedProfile = await findUserProfileById(db, claims.sub)
+
+    if (!updatedProfile) {
+      throw authUnauthorizedError('Profile is unavailable')
+    }
+
+    if (updatedProfile.status !== 'active') {
+      throw new AppError(BizCode.AUTH_FORBIDDEN, 'Account is not active', 403)
+    }
+
+    c.header('Cache-Control', 'private, no-store')
+    return c.json(buildSuccess(UserProfileResponseSchema.parse(updatedProfile), createApiMeta()))
+  },
+)
 
 userRoute.get('/list', async (c) => {
   await requireAdminAccessToken(c)
